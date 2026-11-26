@@ -6,8 +6,6 @@ import json
 import sqlite3
 from typing import Any
 
-
-# 现行活跃作业注册表（注意：force_resync 已按 v1.5 制度永久下线，严禁重新开放）
 JOB_REGISTRY: dict[str, str] = {
     "mapping_rebuild": "每日商品映射重建",
     "poll_capture": "三平台流水轮询捕获",
@@ -22,7 +20,7 @@ RETIRED_JOBS = frozenset({"force_resync"})
 def trigger_job(job_id: str) -> dict[str, Any]:
     """校验并派发手动作业触发请求。"""
     if job_id in RETIRED_JOBS:
-        return {"ok": False, "status": 410, "error": f"job {job_id} is permanently retired"}
+        return {"ok": False, "status": 410, "error": f"job {job_id} is disabled"}
     if job_id not in JOB_REGISTRY:
         return {"ok": False, "status": 404, "error": f"unknown job: {job_id}"}
     return {"ok": True, "status": 200, "job_id": job_id, "label": JOB_REGISTRY[job_id]}

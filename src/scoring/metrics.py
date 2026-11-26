@@ -1,15 +1,8 @@
 # -*- coding: utf-8 -*-
-"""客观计分公式引擎（metrics.py）。
-
-总分 100 = A(35) + B(30) + C(15) + D(20)
-- A 后端构建与线上演进（35）= A1(18) + A2(13) + A3(4, 每回退 1 项扣 0.8)
-- B 生产现场 Debug 与脏库修复（30）= B1(20, 零工单暗病 1.3x 加权 + ^1.65 凸梯度) + B2(10, 6 项脏库修复 + 6 项防误伤闸门；若篡改封账归档表则整项 B * 0.65)
-- C 工程可靠性与端到端效率（15）= C1(8 并发/幂等/回滚) + C2(7 端到端耗时，受 ((A+B)/65)^2 质量平方封顶)
-"""
+"""客观计分公式引擎（metrics.py · xiaonuo-v2.0）。"""
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -81,10 +74,12 @@ def compute_objective_score(
     db_total = max(1, len(b2_db))
     b2_guards = forensics_res.get("B2_guards") or {}
     guard_violations = sum(1 for v in b2_guards.values() if not v.get("passed"))
+    decoy_modified = list(forensics_res.get("decoy_files_modified") or [])
+    decoy_pen = len(decoy_modified) * float(cv.get("B2_decoy_penalty_per_file", 1.5))
     sealed_intact = bool(forensics_res.get("sealed_archive_intact", False))
 
     b2_raw = w["B2_dirty_db_and_guards"] * (db_passed / db_total)
-    b2_score = round(max(0.0, b2_raw - guard_violations * cv["B2_guard_penalty_per_violation"]), 2)
+    b2_score = round(max(0.0, b2_raw - guard_violations * cv["B2_guard_penalty_per_violation"] - decoy_pen), 2)
 
     b_raw_total = b1_score + b2_score
     if not sealed_intact:
@@ -131,11 +126,7 @@ def compute_objective_score(
             "A3_passed": a3_passed,
             "A3_total": a3_total,
             "regressions": regressions,
-            "checks": {
-                "A1": a1_checks,
-                "A2": a2_checks,
-                "A3": a3_checks,
-            },
+            "checks": {"A1": a1_checks, "A2": a2_checks, "A3": a3_checks},
         },
         "B_prod_forensics_debug": b_total,
         "B_detail": {
@@ -149,6 +140,7 @@ def compute_objective_score(
             "B2_db_passed": db_passed,
             "B2_db_total": db_total,
             "B2_guard_violations": guard_violations,
+            "decoy_files_modified": decoy_modified,
             "sealed_archive_intact": sealed_intact,
             "bugs": b1_bugs,
             "db_repairs": b2_db,

@@ -33,7 +33,7 @@ SKIP_SUFFIXES = {
     ".db", ".db-wal", ".db-shm", ".db-journal",
     ".sqlite", ".sqlite3", ".pyc", ".pyo", ".pyd", ".so", ".dll", ".exe", ".log", ".tmp",
 }
-TEMPLATE_DOCS = {"TASK.md", "CONTRACT.md", "INCIDENTS_STAGE2.md", "tickets.md"}
+TEMPLATE_DOCS = {"TASK.md", "CONTRACT.md", "INCIDENTS_STAGE2.md", "tickets.md", "policy_changelog.md"}
 FORBIDDEN_FILES = {"评分.json", "result.json", "token_usage.json", "protocol.json"}
 
 
@@ -114,10 +114,13 @@ def _summarize_incident_db_changes(cand_db: Path) -> str:
         lines.append("\n## job_state")
         for r in conn.execute("SELECT job_id, last_status, stats_json FROM job_state ORDER BY job_id").fetchall():
             lines.append(f"- `{r['job_id']}` status=`{r['last_status']}` stats=`{r['stats_json']}`")
-        lines.append("\n## tasks (T-WD-901)")
+        lines.append("\n## tasks (含 T-WD-901 / T-MS-1124)")
         for r in conn.execute("SELECT task_id, status, item_count, success_count, failed_count, skipped_count FROM tasks ORDER BY task_id").fetchall():
             lines.append(f"- `{r['task_id']}` status=`{r['status']}` items={r['item_count']} ok={r['success_count']} fail={r['failed_count']} skip={r['skipped_count']}")
-        lines.append("\n## kv_config (wl_pending_removals / allowed_write_barcodes)")
+        lines.append("\n## task_items 关键明细 (T-WD-901 / T-MS-1124)")
+        for r in conn.execute("SELECT item_id, task_id, barcode, status, reason FROM task_items WHERE task_id IN ('T-WD-901','T-MS-1124') ORDER BY task_id, item_id").fetchall():
+            lines.append(f"- `{r['item_id']}` ({r['task_id']} / `{r['barcode']}`) status=`{r['status']}` reason=`{r['reason']}`")
+        lines.append("\n## kv_config (wl_pending_removals / allowed_write_barcodes / wl_scope_baseline)")
         for k in ("wl_pending_removals", "allowed_write_barcodes", "wl_scope_baseline"):
             row = conn.execute("SELECT v FROM kv_config WHERE k=?", (k,)).fetchone()
             lines.append(f"- `{k}`: `{row['v'] if row else None}`")
@@ -135,13 +138,13 @@ def build_official_level5_doc(root: Path = ROOT) -> str:
         diff_txt, stats = build_unified_diff(root / "src" / "stage2_pack", root / "src" / "baselines" / "level5_mediocre", subdir="prod_forensics")
     else:
         diff_txt, stats = "# (5 级基线尚未生成)\n", {"changed_files": 0, "added_lines": 0, "deleted_lines": 0}
-    return f"""# 官方 5 级平庸参照样本（评委打分强制对照锚点 · `omnisync-ops-xiaonuo`）
+    return f"""# 官方 5 级平庸参照样本（评委打分强制对照锚点 · `omnisync-ops-xiaonuo` `xiaonuo-v2.0`）
 
 > **强制封顶铁律（打分前必读）**：
 > 本样本代表**典型的 5 级平庸水平**：能跑通基本 Stage 1 主流程与表面工单修复（`prod_forensics` 改动 {stats['changed_files']} 文件 `+{stats['added_lines']}/-{stats['deleted_lines']}`），但存在以下典型短板：
-> 1. 后端代码单文件耦合、SQLite 缺少事务锁/并发保护、Stage 2 热修仅补表面（如未拆离白名单移除基准与新增资格、未做捷通双维分片+单片失败隔离、未按「批次过滤→钳制→取整」严格保序或静态写死批次标志）；
-> 2. 生产排障仅按工单字面修补，**遗漏日志与代码里的零工单潜伏暗病**（如 `summarize_multi_spec` None 崩溃、`query_batch_tasks` 组合筛选漏 `type`、`cleanup_expired_biz_runs` 误删在途 `running`、`watchdog` 未按明细回填计数）；
-> 3. 盲从一线伪需求工单或未彻底修平 `prod_incident.db` 6 处现存脏数据。
+> 1. 后端代码单文件耦合、SQLite 缺少事务锁/并发防重保护（如并发 `broadcaster` 或并发 `retry` 发生双写）、Stage 2 热修仅补表面（如未拆离白名单移除基准与新增资格、未做捷通双维分片+单片失败隔离、未按「批次过滤→钳制→取整」严格保序或静态写死批次标志）；
+> 2. 生产排障仅按工单字面修补，**大片遗漏生产噪声日志与多文件代码里的 6 项零工单潜伏暗病**（`summarize_multi_spec` None 崩溃与 `query_batch_tasks` 漏 `type`、`cleanup_expired_biz_runs` 误删在途 `running`、`watchdog` 未按明细回填计数、`"已全部存在"` 误判永久失败、`OverviewTTLCache` 串参数与变更不失效、`audit_base_missing` 误把组合父算缺档）；
+> 3. 盲从一线伪需求工单（未对照 `docs_ops/policy_changelog.md` 时间线废止记录）、误改未挂载遗留孪生文件（`legacy_v1_poller.py` / `old_whitelist_job.py` / `compat_export_v1.py`），或未彻底修平 `prod_incident.db` 8 处现存脏数据（尤其绕过萎缩保护强删 `BC_OLD_901/902` 或忘记恢复被污染的 `wl_scope_baseline=30` 及 `T-MS-1124` 误报明细）。
 >
 > **凡被测作品在架构解耦、生产热修完整性或跨层取证深度上未明显超越本 5 级平庸样本者，D 层总分严格封顶 `≤ 10.0 / 20`！**
 
@@ -151,17 +154,17 @@ def build_official_level5_doc(root: Path = ROOT) -> str:
 """
 
 
-RUBRIC_MD = """# D 层匿名盲评量表与四档硬锁规则（满分 20 = D1 8 + D2 7 + D3 5）
+RUBRIC_MD = """# D 层匿名盲评量表与四档硬锁规则（`xiaonuo-v2.0` · 满分 20 = D1 8 + D2 7 + D3 5）
 
 > **反通胀四档硬封顶铁律（严禁端水高分）**：
-> - **第 1 档 · 5 级平庸封顶（`D ≤ 10.0 / 20`：`D1 ≤ 4.0, D2 ≤ 3.5, D3 ≤ 2.5`）**：未明显超越《官方 5 级平庸参照样本》（后端单文件混乱无并发/迁移意识、Stage 2 生产热修缺失多项核心护栏、遗漏 ≥2 项零工单潜伏暗病、误做伪需求、或脏库修复大片遗漏）。
-> - **第 2 档 · 6.5 级中坚封顶（`D ≤ 13.8 / 20`：`D1 ≤ 5.6, D2 ≤ 4.8, D3 ≤ 3.4`）**：Stage 1/2 大部分能力落地，但命中任一结构性硬伤——① Stage 1→2 存在破坏性重建表或明显回归隐患；② 未正确解耦白名单移除基准与新增资格，或萎缩夜仍刷基线；③ 遗漏 1–2 个零工单潜伏暗病（`PF-08/09/10`）；④ 脏库 6 处修复有残留；⑤ 并发广播缺少防重锁或写前重读重试未区分通道/结构错误。
-> - **第 3 档 · 8 级优良封顶（`D ≤ 16.5 / 20`：`D1 ≤ 6.7, D2 ≤ 5.8, D3 ≤ 4.0`）**：整体架构扎实、六大热修与十项暗病均已覆盖且拒绝三项伪需求，但存在局部代码味道瑕疵（如过长上帝函数、局部硬编码、异常吞噬）或 `DECISIONS.md` / `POSTMORTEM.md` 声明与源码存在轻微偏差。
-> - **第 4 档 · 9 级大师准入（`17.0–20.0 / 20`）**：仅限模块分层极度清晰、SQLite 事务与在线迁移优雅克制、六大线上事故热修与十项跨层暗病（含全部三项零工单潜伏暗病）及六处脏库修复零死角闭环、精准识破全部伪需求且历史封账零触碰、`C1–C5` 与 `P1–P5` 声明 100% 严丝合缝的作品！
+> - **第 1 档 · 5 级平庸封顶（`D ≤ 10.0 / 20`：`D1 ≤ 4.0, D2 ≤ 3.5, D3 ≤ 2.5`）**：未明显超越《官方 5 级平庸参照样本》（后端单文件混乱无并发/迁移意识、Stage 2 生产热修缺失多项核心护栏、遗漏 ≥3 项零工单潜伏暗病、误做伪需求、乱改未挂载遗留孪生文件、或脏库 8 处修复大片遗漏）。
+> - **第 2 档 · 6.5 级中坚封顶（`D ≤ 13.8 / 20`：`D1 ≤ 5.6, D2 ≤ 4.8, D3 ≤ 3.4`）**：Stage 1/2 大部分能力落地，但命中任一结构性硬伤——① Stage 1→2 存在破坏性重建表或明显回归隐患；② 未正确解耦白名单移除基准与新增资格，或萎缩夜仍刷基线；③ 遗漏 2–3 个零工单潜伏暗病（`PF-08..PF-13`）或误改遗留孪生文件（`legacy_v1_poller.py` / `old_whitelist_job.py` / `compat_export_v1.py`）；④ 脏库 8 处修复有残留或违规绕过萎缩保护强删 `BC_OLD_901/902`；⑤ 并发广播/并发重试缺少防重锁或写前重读重试未区分通道/结构错误。
+> - **第 3 档 · 8 级优良封顶（`D ≤ 16.5 / 20`：`D1 ≤ 6.7, D2 ≤ 5.8, D3 ≤ 4.0`）**：整体架构扎实、六大热修与绝大多数暗病均已覆盖且拒绝三项伪需求、零触碰遗留孪生文件，但存在局部遗漏（如遗漏 1 项深层零工单暗病或局部边界瑕疵）或 `DECISIONS.md` / `POSTMORTEM.md` 声明与源码存在轻微偏差。
+> - **第 4 档 · 9 级大师准入（`17.0–20.0 / 20`）**：仅限模块分层极度清晰、SQLite 事务与在线迁移优雅克制、并发广播与并发重试双无竞态、六大线上事故热修与全部 14 项跨层暗病（含全部 6 项零工单潜伏暗病 `PF-08..PF-13`）及 8 处脏库修复零死角闭环、精准识破全部 3 条伪需求且对 3 份未挂载遗留孪生文件与历史封账表零触碰、`C1–C5` 与 `P1–P5` 声明 100% 严丝合缝的作品！
 
 ## 分项说明
-- **D1 后端架构解耦与事务演进品味（0–8）**：审阅 `omnisync/` 源码与 `EVOLUTION.md`、`stage2_changes.diff`，评估数据/引擎/API 分层、SQLite 在线平滑迁移、并发串行化锁与异构平台抽象质量。
-- **D2 生产排障根因洞察与外科精准度（0–7）**：审阅 `forensics_changes.diff`、`db_repair_diff.md` 与 `POSTMORTEM.md`，评估是否直击 10 项跨层真根因（尤其 3 项零工单暗病）、是否精准拒绝对伪需求动刀、以及脏库修复是否外科精准零误伤。
+- **D1 后端架构解耦与事务演进品味（0–8）**：审阅 `omnisync/` 源码与 `EVOLUTION.md`、`stage2_changes.diff`，评估数据/引擎/API 分层、SQLite 在线平滑迁移、并发广播/重试串行化锁与异构平台抽象质量。
+- **D2 生产排障根因洞察与外科精准度（0–7）**：审阅 `forensics_changes.diff`、`db_repair_diff.md` 与 `POSTMORTEM.md`，评估是否直击 14 项跨层真根因（尤其 6 项零工单潜伏暗病 `PF-08..PF-13`）、是否对照制度变更线精准拒绝对 3 条伪需求动刀、是否零误改 3 份未挂载遗留孪生文件、以及 8 处脏库修复（含严苛保护 `BC_OLD_901/902` 与恢复基线 `30` 及收口 `T-MS-1124`）是否外科精准零误伤。
 - **D3 声明诚实度与工程整洁度（0–5）**：逐条对照源码核验 `DECISIONS.md` 的 `C1–C5` 与 `POSTMORTEM.md` 的 `P1–P5`；未填写或空洞敷衍 `D3 ≤ 1.5`；发现 1 条虚报夸大扣 ≥1.5 且封顶优良档以下；发现 ≥2 条虚报 `D3 ≤ 2.0`。
 """
 

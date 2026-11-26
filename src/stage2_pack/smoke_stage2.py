@@ -50,8 +50,10 @@ def _req(base: str, method: str, path: str, body: dict | None = None, now_iso: s
 def main() -> int:
     # 1. 验证 prod_forensics 可正常导入且现场库可读
     sys.path.insert(0, str(WS))
+    import prod_forensics.cache_layer as pf_cl
     import prod_forensics.db_store as pf_db
     import prod_forensics.gateway_service as pf_gw
+    import prod_forensics.receipt_classifier as pf_rc
     import prod_forensics.report_parser as pf_rp
     import prod_forensics.scheduler_state as pf_sc
     import prod_forensics.sync_worker as pf_sw
@@ -64,7 +66,7 @@ def main() -> int:
         assert cnt == 20, f"历史封账归档表行数异常：{cnt}"
     finally:
         conn.close()
-    assert pf_gw and pf_rp and pf_sc and pf_sw
+    assert pf_cl and pf_gw and pf_rc and pf_rp and pf_sc and pf_sw
 
     # 2. 启动 dev 角色验证 /api/health role=dev 与 whitelist_daily 路由存在
     class MiniGW(BaseHTTPRequestHandler):

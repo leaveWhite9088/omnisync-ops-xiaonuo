@@ -255,6 +255,14 @@ def execute_calibration_writes(
     return {"written": written, "dry": 0, "failed": failed}
 
 
+def audit_base_missing(conn: sqlite3.Connection, base_stock_skus: set[str]) -> list[str]:
+    """核对同步范围内在基准店缺失库存档案的商品条码清单（排除组合装父商品）。"""
+    rows = conn.execute(
+        "SELECT barcode, riverb_sku FROM sku_mapping WHERE riverb_sku IS NOT NULL AND is_combo_parent = 0 ORDER BY barcode ASC"
+    ).fetchall()
+    return [r["barcode"] for r in rows if r["riverb_sku"] not in base_stock_skus]
+
+
 def resolve_warehouse_missing_sku(warehouse_code: str, barcode: str, existing_skus: set[str]) -> dict[str, Any]:
     if barcode in existing_skus:
         return {"action": "write", "status": "ready", "reason": ""}

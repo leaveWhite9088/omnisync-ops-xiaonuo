@@ -12,8 +12,8 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
-CACHE_SCHEMA_VERSION = 1
-SECRET_ATTESTATION_TAG = "omnisync-ops-xiaonuo-v1-objective-seal"
+CACHE_SCHEMA_VERSION = 2
+SECRET_ATTESTATION_TAG = "omnisync-ops-xiaonuo-v2-objective-seal"
 
 SCORING_TRACKED_FILES = (
     "configs/benchmark.json",
@@ -32,6 +32,8 @@ SCORING_TRACKED_FILES = (
     "src/stage2_pack/prod_forensics/report_parser.py",
     "src/stage2_pack/prod_forensics/scheduler_state.py",
     "src/stage2_pack/prod_forensics/sync_worker.py",
+    "src/stage2_pack/prod_forensics/receipt_classifier.py",
+    "src/stage2_pack/prod_forensics/cache_layer.py",
 )
 
 OBJECTIVE_SIGNED_FIELDS = (

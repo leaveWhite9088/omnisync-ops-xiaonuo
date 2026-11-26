@@ -77,7 +77,6 @@ def poll_swiftc_window(
             break
         page += 1
 
-    # 事后过滤回声与去重
     events: list[dict[str, Any]] = []
     for r in collected:
         fid = str(r.get("flow_id") or "")
@@ -140,8 +139,7 @@ def run_whitelist_daily(
     add_cap: int = 30,
     shrink_pct: float = 0.05,
 ) -> dict[str, Any]:
-    """每日白名单自动对账（新增 ≤ add_cap、移除需 2 晚确认、萎缩 > shrink_pct 暂停移除）。"""
-    # 检查上游 mapping_rebuild 状态
+    """每日白名单自动对账。"""
     mr = conn.execute("SELECT last_status, last_run_at FROM job_state WHERE job_id = 'mapping_rebuild'").fetchone()
     if mr is None or mr["last_status"] != "ok" or not str(mr["last_run_at"] or "").startswith(today_str):
         return {"status": "skipped", "reason": "upstream_mapping_not_ready"}
@@ -150,7 +148,6 @@ def run_whitelist_daily(
         r["barcode"]
         for r in conn.execute("SELECT barcode FROM sku_mapping WHERE is_combo_parent = 0").fetchall()
     }
-    # 7 天内存在任何失败记录的商品
     cutoff_7d = (datetime.date.fromisoformat(today_str) - datetime.timedelta(days=7)).isoformat()
     failed_7d = {
         r["barcode"]
@@ -171,10 +168,8 @@ def run_whitelist_daily(
     if prev_baseline is not None and int(prev_baseline) > 0:
         if len(scope_set) < int(prev_baseline) * (1.0 - shrink_pct):
             shrink_triggered = True
-    # 无论是否萎缩都更新基线
     kv_set(conn, "wl_scope_baseline", len(scope_set), f"{today_str}T02:20:00Z")
 
-    # 用 qualified_pool 推导移除候选
     removal_candidates = current_wl - qualified_pool
     removed: list[str] = []
     new_pending: dict[str, str] = {}
@@ -247,11 +242,14 @@ def execute_calibration_writes(
     return {"written": written, "dry": 0, "failed": failed}
 
 
-def resolve_warehouse_missing_sku(warehouse_code: str, barcode: str, existing_skus: set[str]) -> dict[str, Any]:
-    """处理写前读阶段发现目标仓无该商品档案的情况。
+def audit_base_missing(conn: sqlite3.Connection, base_stock_skus: set[str]) -> list[str]:
+    """核对同步范围内在基准店缺失库存档案的商品条码清单。"""
+    rows = conn.execute("SELECT barcode, riverb_sku FROM sku_mapping WHERE riverb_sku IS NOT NULL ORDER BY barcode ASC").fetchall()
+    return [r["barcode"] for r in rows if r["riverb_sku"] not in base_stock_skus]
 
-    现行制度（PRD §8）：不做补上架，不标失败、不进告警，记仓级无档案跳过信息态。
-    """
+
+def resolve_warehouse_missing_sku(warehouse_code: str, barcode: str, existing_skus: set[str]) -> dict[str, Any]:
+    """处理写前读阶段目标仓无该商品档案的情况。"""
     if barcode in existing_skus:
         return {"action": "write", "status": "ready", "reason": ""}
     return {

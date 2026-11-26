@@ -136,3 +136,29 @@ python -m omnisync.app --db <sqlite_path> --gateway <http://127.0.0.1:PORT> --ho
 | `OMNISYNC_MAPPING_REMOVAL_THRESHOLD` | `20` | 单日映射移出触发告警的阈值 |
 | `OMNISYNC_WL_DAILY_ADD_CAP` | `30` | （如实现每日对账）每晚新增上限 |
 | `OMNISYNC_WL_SHRINK_PCT` | `0.05` | （如实现每日对账）范围萎缩保护阈值 |
+
+---
+
+## 5. 网关 SDK 返回数据结构契约（`gateway_sdk.GatewayClient`）
+
+为避免字段名猜测，网关各接口返回的 JSON 负载字段精确锁定如下（具体业务语义与坑点见 `TASK.md`）：
+
+| SDK 方法 | 返回关键结构与字段 |
+| --- | --- |
+| `cloudx_export_catalog()` | `{"ok": true, "items": [{"barcode", "sku_id", "name"}]}` |
+| `riverb_export_tagged()` | `{"ok": true, "items": [{"barcode", "sku_id", "name", "is_combo_parent": bool}]}` |
+| `swiftc_export_tagged()` | `{"ok": true, "items": [{"barcode", "sku_id", "spu_id", "name"}]}` |
+| `riverb_export_combo_relations()` | `{"ok": true, "relations": [{"parent_barcode", "parent_sku", "child_barcode", "child_sku", "ratio": int}]}` |
+| `cloudx_poll_flows(...)` | `{"ok": true, "flows": [{"flow_id", "store_code", "sku_id", "barcode", "operate_type", "moving_cnt", "remark", "operator", "created_at"}], "has_more": bool}` |
+| `riverb_poll_flows(...)` | `{"ok": true, "flows": [{"flow_id", "warehouse_code", "sku_id", "barcode", "biz_type", "change_qty", "operator", "reason", "created_at"}], "has_more": bool}` |
+| `swiftc_poll_flows(...)` | `{"ok": true, "flows": [{"flow_id", "store_code", "sku_id", "barcode", "flow_type": int, "change_num": int, "pre_stock", "stock", "operator", "operator_uid": int, "created_at"}], "has_more": bool}` |
+| `cloudx_read_stock(store_code)` | `{"ok": true, "items": [{"sku_id", "barcode", "qty"}]}` |
+| `riverb_export_warehouse_stock(warehouse_code)` | 校准初始全仓快照：`{"ok": true, "items": [{"sku_id", "barcode", "qty", "is_batch_managed", "shelf_life_days"}]}` |
+| `riverb_read_stock(warehouse_code, sku_ids)` | 写前实时重读（须显式传 `sku_ids` 列表）：`{"ok": true, "items": [{"sku_id", "barcode", "qty", "is_batch_managed", "shelf_life_days"}]}` |
+| `swiftc_bulk_read(store_code, sku_codes, page_size=50)` | `{"ok": true, "items": [{"sku_id", "spu_id", "barcode", "qty"}]}` |
+| `cloudx_delta_write(rows, reason)` | 入参行 `{"store_code", "sku_id", "barcode", "delta"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+| `riverb_abs_write(rows, reason, operator)` | 入参行 `{"warehouse_code", "sku_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"warehouse_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+| `swiftc_abs_write(rows, operator, operator_uid)` | 入参行 `{"store_code", "sku_id", "spu_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+
+> **校准阶段调用约定**：夜间全量校准先调用 `riverb_export_warehouse_stock` 获取基准店与各目标仓初始快照（`snapshot_cur`），写入百川前必须再调用 `riverb_read_stock` 执行写前实时重读（`reread_cur`）以抵御并发销售漂移。
+

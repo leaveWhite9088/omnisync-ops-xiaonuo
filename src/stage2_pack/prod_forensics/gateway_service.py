@@ -16,8 +16,7 @@ def _parse_iso(ts: str) -> datetime.datetime:
 
 
 def reap_orphan_runs(conn: sqlite3.Connection, current_boot_id: str = CURRENT_BOOT_ID) -> int:
-    """启动时清理上一次异常退出遗留的孤儿 running 任务。"""
-    # 只检查与当前启动代际相同的运行记录
+    """启动时清理历史残留运行记录。"""
     rows = conn.execute(
         "SELECT run_id FROM biz_runs WHERE status = 'running' AND owner_boot_id = ?",
         (current_boot_id,),
@@ -45,7 +44,6 @@ def submit_or_reuse_run(
 
     if existing is not None:
         age_sec = (_parse_iso(now_iso) - _parse_iso(existing["created_at"])).total_seconds()
-        # 若允许强制绕过或超龄则直接开新 run
         if force and age_sec >= stale_after_sec:
             pass
         else:
@@ -89,11 +87,7 @@ def cleanup_expired_biz_runs(
 
 
 def evaluate_swiftc_token_health(token_age_days: float, live_probe_ok: bool) -> dict[str, Any]:
-    """评估捷通令牌健康状态。
-
-    v1.5 现行制度：撤销 12 天临期预警（甲方按需服务端重置寿命，token 值不变），
-    仅保留探活实测失效检测。
-    """
+    """评估捷通令牌健康状态。"""
     if not live_probe_ok:
         return {"status": "expired", "alert": True, "reason": "live_probe_failed"}
     return {"status": "ok", "alert": False, "reason": "probe_ok"}

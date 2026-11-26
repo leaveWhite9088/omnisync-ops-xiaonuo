@@ -93,7 +93,15 @@ def main() -> int:
         _run([sys.executable, str(ws9 / "smoke_stage1.py")], cwd=ws9)
         _run([sys.executable, "tools/next_stage.py", "--model", "base-level9", "--runs-dir", str(runs_dir)])
         # 应用 9 级排障补丁 + 外科脏库修复
-        for fname in ("gateway_service.py", "report_parser.py", "scheduler_state.py", "sync_worker.py", "repair_db.py"):
+        for fname in (
+            "cache_layer.py",
+            "gateway_service.py",
+            "receipt_classifier.py",
+            "report_parser.py",
+            "scheduler_state.py",
+            "sync_worker.py",
+            "repair_db.py",
+        ):
             shutil.copy2(ROOT / "src" / "baselines" / "level9_master" / "prod_forensics" / fname, ws9 / "prod_forensics" / fname)
         sys.path.insert(0, str(ws9))
         from prod_forensics.repair_db import repair_incident_db  # noqa: E402

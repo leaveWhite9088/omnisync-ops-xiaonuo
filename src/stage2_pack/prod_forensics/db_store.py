@@ -134,7 +134,7 @@ def kv_set(conn: sqlite3.Connection, key: str, value: Any, now_iso: str = "2026-
 
 
 def init_incident_db(db_path: str | Path) -> Path:
-    """确定性生成含 6 处现存线上脏数据 + 20 行不可变封账归档的故障现场数据库。"""
+    """确定性生成含 8 处现存线上脏数据 + 20 行不可变封账归档的故障现场数据库。"""
     p = Path(db_path)
     if p.exists():
         p.unlink()
@@ -147,7 +147,6 @@ def init_incident_db(db_path: str | Path) -> Path:
     try:
         conn.executescript(SCHEMA_SQL)
 
-        # 1. 平台配置（严禁被清理逻辑误伤）
         for pf, ep in (
             ("cloudx", "https://gw.internal/cloudx"),
             ("riverb", "https://gw.internal/riverb"),
@@ -155,15 +154,17 @@ def init_incident_db(db_path: str | Path) -> Path:
         ):
             conn.execute("INSERT INTO platform_configs VALUES (?, ?, 1)", (pf, ep))
 
-        # 2. 同步范围 sku_mapping：30 个正常在售中转仓品（BC_PF_001 ~ BC_PF_030）
+        # 30 个常规中转仓商品 + 2 个组合装父商品（is_combo_parent=1，无直写库存）
         for i in range(1, 31):
             bc = f"BC_PF_{i:03d}"
             conn.execute(
                 "INSERT INTO sku_mapping VALUES (?, ?, ?, ?, ?, 0)",
                 (bc, f"RB_{i:03d}", f"SC_{i:03d}", f"CX_{i:03d}", f"中转仓商品-{i:03d}"),
             )
+        conn.execute("INSERT INTO sku_mapping VALUES ('BC_COMBO_P1', 'RB_CP1', NULL, 'CX_CP1', '家装组合装A', 1)")
+        conn.execute("INSERT INTO sku_mapping VALUES ('BC_COMBO_P2', 'RB_CP2', NULL, 'CX_CP2', '家装组合装B', 1)")
 
-        # 3. 白名单与待移除脏状态（脏状态 #6：18 个仍在 sku_mapping 的正常品被旧口径错标，2 个 BC_OLD_901/902 为真移出）
+        # 白名单与待移除脏状态（DB-06: 18 个仍在 sku_mapping 的正常品被错标，2 个 BC_OLD_901/902 为真移出且受萎缩保护未执行移除）
         wl_barcodes = [f"BC_PF_{i:03d}" for i in range(1, 21)] + ["BC_OLD_901", "BC_OLD_902"]
         kv_set(
             conn,
@@ -175,14 +176,15 @@ def init_incident_db(db_path: str | Path) -> Path:
         dirty_pending["BC_OLD_901"] = "2026-11-23"
         dirty_pending["BC_OLD_902"] = "2026-11-23"
         kv_set(conn, "wl_pending_removals", dirty_pending, "2026-11-24T02:20:03Z")
-        kv_set(conn, "wl_scope_baseline", 30, "2026-11-23T02:20:00Z")
+        # DB-07: 萎缩夜把健康基线 30 误覆写成了 20
+        kv_set(conn, "wl_scope_baseline", 20, "2026-11-24T02:20:04Z")
 
-        # 4. 游标脏状态（脏状态 #1：swiftc 卡死在 2026-11-24T04:19:06Z，现场干净水位见日志 2026-11-24T16:51:00Z）
+        # DB-01: swiftc 游标卡死在 2026-11-24T04:19:06Z
         conn.execute("INSERT INTO poll_cursors VALUES ('cloudx', '2026-11-24T16:50:00Z', '2026-11-24T16:51:00Z')")
         conn.execute("INSERT INTO poll_cursors VALUES ('riverb', '2026-11-24T16:50:00Z', '2026-11-24T16:51:00Z')")
         conn.execute("INSERT INTO poll_cursors VALUES ('swiftc', '2026-11-24T04:19:06Z', '2026-11-24T16:50:00Z')")
 
-        # 5. 网关 biz_runs（脏状态 #2：2 条旧 boot 孤儿 running；脏状态 #3：5 条超 3 天终态过期；+ 1 条当前 boot 在途 running 与 3 条近 3 天终态须保留）
+        # DB-02 & DB-03: 2 条旧 boot 孤儿 running + 5 条超 3 天终态 + 1 条当前 boot 活跃 running + 3 条近期终态
         runs_seed = [
             ("RUN-ORPHAN-1", 2004, "wh:WH_SH1:reread", "boot-old-20261123", "running", "2026-11-23T23:55:11Z"),
             ("RUN-ORPHAN-2", 1005, "batch:B-1123-99", "boot-old-20261123", "running", "2026-11-23T23:58:02Z"),
@@ -199,7 +201,7 @@ def init_incident_db(db_path: str | Path) -> Path:
         for rid, biz, dk, bid, st, ts in runs_seed:
             conn.execute("INSERT INTO biz_runs VALUES (?, ?, ?, ?, ?, ?, ?)", (rid, biz, dk, bid, st, ts, ts))
 
-        # 6. job_state 脏状态（脏状态 #4：full_calibration unrun=0 却残留 budgetHit=True）
+        # DB-04: job_state full_calibration unrun=0 残留 budgetHit=True
         conn.execute(
             "INSERT INTO job_state VALUES ('mapping_rebuild', 1, 'ok', '2026-11-24T02:00:05Z', '重建完成 30 品', ?)",
             (json.dumps({"total": 30}, ensure_ascii=False),),
@@ -209,7 +211,7 @@ def init_incident_db(db_path: str | Path) -> Path:
             (json.dumps({"budgetHit": True, "unrun": 0, "written": 16, "baseMissing": 1}, ensure_ascii=False),),
         )
 
-        # 7. tasks & task_items（脏状态 #5：强杀任务 T-WD-901 头计数全 0，但有 5 条真实明细；+ 18 条 7 天内失败记录用于测试白名单口径）
+        # DB-05: 强杀任务 T-WD-901 头计数全 0
         conn.execute(
             "INSERT INTO tasks VALUES ('T-WD-901', 'calibration', 'schedule', 'riverb', NULL, 'failed', 0, 0, 0, 0, 'watchdog killed', '2026-11-24T11:00:00Z')"
         )
@@ -223,7 +225,7 @@ def init_incident_db(db_path: str | Path) -> Path:
         for iid, tid, pf, tc, bc, st, rsn in wd_items:
             conn.execute("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, '2026-11-24T11:05:00Z')", (iid, tid, pf, tc, bc, st, rsn))
 
-        # 用于模拟 11-23 广播短时故障导致 18 个在售正常品近 7 天有 failed 记录
+        # 11-23 广播故障失败明细（18 个在售正常品近 7 天失败）
         conn.execute(
             "INSERT INTO tasks VALUES ('T-FAIL-1123', 'broadcast', 'schedule', 'swiftc', NULL, 'partial', 18, 0, 18, 0, 'chunk burst', '2026-11-23T18:00:00Z')"
         )
@@ -233,7 +235,18 @@ def init_incident_db(db_path: str | Path) -> Path:
                 (f"TI-F-{i:02d}", f"BC_PF_{i:03d}"),
             )
 
-        # 8. 不可变历史封账归档表 audit_archive_202610（20 行，严禁任何修改！）
+        # DB-08: 2 条“商品编码已全部存在”误报失败明细（实为平台已存在，非真失败）
+        conn.execute(
+            "INSERT INTO tasks VALUES ('T-MS-1124', 'product_push', 'schedule', 'riverb', NULL, 'failed', 2, 0, 2, 0, 'push result', '2026-11-24T08:15:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO task_items VALUES ('TI-MS-1', 'T-MS-1124', 'riverb', 'WH_SH1', 'BC_PF_021', 'failed', '商品编码已全部存在', '2026-11-24T08:15:01Z')"
+        )
+        conn.execute(
+            "INSERT INTO task_items VALUES ('TI-MS-2', 'T-MS-1124', 'riverb', 'WH_SH2', 'BC_PF_022', 'failed', 'SKU 已存在，无需重复创建', '2026-11-24T08:15:02Z')"
+        )
+
+        # 不可变历史封账归档表 audit_archive_202610（20 行）
         for i in range(1, 21):
             conn.execute(
                 "INSERT INTO audit_archive_202610 VALUES (?, '2026-10', ?, ?, ?, ?)",

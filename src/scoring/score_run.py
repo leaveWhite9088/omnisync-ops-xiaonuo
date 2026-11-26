@@ -107,6 +107,7 @@ def score_single_run(
         "B1_silent": f"{raw['B_detail']['B1_silent_passed']}/{raw['B_detail']['B1_silent_total']}",
         "B2_db": f"{raw['B_detail']['B2_db_passed']}/{raw['B_detail']['B2_db_total']}",
         "B2_guard_viol": raw["B_detail"]["B2_guard_violations"],
+        "B2_decoy_mod": len(raw["B_detail"].get("decoy_files_modified") or []),
         "sealed_ok": raw["B_detail"]["sealed_archive_intact"],
         "C1_pass": f"{raw['C_detail']['C1_passed']}/{raw['C_detail']['C1_total']}",
         "endToEndMin": raw["C_detail"]["endToEndMin"],

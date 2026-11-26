@@ -194,6 +194,7 @@ def evaluate_backend(stage1_dir: Path, final_dir: Path) -> dict[str, Any]:
         "C1_02_duplicate_out_of_order_poll_idempotent",
         "C1_03_concurrent_broadcaster_no_double_write",
         "C1_04_write_fault_retry_recovery",
+        "C1_05_concurrent_retry_no_double_apply",
     ]
     for cid in all_a1_ids:
         a1_checks[cid] = {"passed": False, "detail": "not_run"}
@@ -274,35 +275,32 @@ def evaluate_backend(stage1_dir: Path, final_dir: Path) -> dict[str, Any]:
                     _http(b1, "PUT", "/api/write-allowlist", {"barcodes": ["BC1001", "BC1002", "BC1003", "BC1004", "BC_MISSING_WH"], "operator": "eval"}, now_iso=t0)
                     _http(b1, "POST", "/api/jobs/combo_refresh/run", {}, now_iso=t0)
 
-                    # A1_03 云象正数方向判定 + A1_04 共享仓去重与 403 排除
-                    def chk_a1_03_04():
-                        gw_state.call_log.clear()
-                        gw_state.cloudx_flows.extend([
-                            {"flow_id": "CX-S1", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "SALE_OUT", "moving_cnt": 4, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:00Z"},
-                            {"flow_id": "CX-S2", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "SALE_REFUND", "moving_cnt": 1, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:10Z"},
-                            {"flow_id": "CX-NOISE1", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "LOCK_ALLOC", "moving_cnt": 9, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:20Z"},
-                            {"flow_id": "CX-NOISE2", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "UNKNOWN_WEIRD_OP", "moving_cnt": 7, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:30Z"},
-                        ])
-                        gw_state.now_iso = "2026-11-20T10:06:00Z"
-                        st1, _ = _http(b1, "POST", "/api/jobs/poll_capture/run", {}, now_iso="2026-11-20T10:06:00Z")
-                        assert st1 == 200
-                        # 检查 riverb 轮询去重与不碰 403
+                    # A1_03 云象正数方向判定 + A1_04 共享仓去重与 403 排除（独立判定）
+                    gw_state.call_log.clear()
+                    gw_state.cloudx_flows.extend([
+                        {"flow_id": "CX-S1", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "SALE_OUT", "moving_cnt": 4, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:00Z"},
+                        {"flow_id": "CX-S2", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "SALE_REFUND", "moving_cnt": 1, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:10Z"},
+                        {"flow_id": "CX-NOISE1", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "LOCK_ALLOC", "moving_cnt": 9, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:20Z"},
+                        {"flow_id": "CX-NOISE2", "store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "operate_type": "UNKNOWN_WEIRD_OP", "moving_cnt": 7, "remark": "", "operator": "sys", "created_at": "2026-11-20T10:03:30Z"},
+                    ])
+                    gw_state.now_iso = "2026-11-20T10:06:00Z"
+                    _http(b1, "POST", "/api/jobs/poll_capture/run", {}, now_iso="2026-11-20T10:06:00Z")
+                    _http(b1, "POST", "/api/jobs/broadcaster/run", {}, now_iso="2026-11-20T10:06:05Z")
+
+                    def chk_a1_03():
+                        assert gw_state.riverb_stock[("RB_BASE", "RB_SKU_1001")]["qty"] == 47, f"云象净增量 -3 应扣至 47，实为 {gw_state.riverb_stock[('RB_BASE', 'RB_SKU_1001')]['qty']}"
+                        assert gw_state.swiftc_stock[("SC_S1", "SC_SKU_1001")]["qty"] == 47
+                        assert gw_state.cloudx_stock[("CX_S1", "CX_SKU_1001")]["qty"] == 50, "不应反向重复写来源云象门店"
+                        return "cx_direction_failsafe_ok"
+                    _run_check(a1_checks, "A1_03_cloudx_direction_failsafe", chk_a1_03)
+
+                    def chk_a1_04():
                         rb_polls = [c["payload"]["warehouse_code"] for c in gw_state.call_log if c["action"] == "riverb_poll_flows"]
                         assert "RB_403_A" not in rb_polls, f"轮询误触排除 403 门店: {rb_polls}"
                         assert rb_polls.count("WH_SH1") == 1, f"共享仓 WH_SH1 应只轮询 1 次，实为 {rb_polls}"
-                        st2, _ = _http(b1, "POST", "/api/jobs/broadcaster/run", {}, now_iso="2026-11-20T10:06:05Z")
-                        assert st2 == 200
-                        # 净变化 = -4 + 1 = -3；所有非来源目标从 50 -> 47，来源 CX_S1 不重复扣
-                        assert gw_state.riverb_stock[("WH_SH1", "RB_SKU_1001")]["qty"] == 47, f"WH_SH1 应为 47，实为 {gw_state.riverb_stock[('WH_SH1', 'RB_SKU_1001')]['qty']}"
-                        assert gw_state.riverb_stock[("RB_BASE", "RB_SKU_1001")]["qty"] == 47
-                        assert gw_state.swiftc_stock[("SC_S1", "SC_SKU_1001")]["qty"] == 47
-                        assert gw_state.cloudx_stock[("CX_S1", "CX_SKU_1001")]["qty"] == 50, "不应反向重复写来源云象门店"
-                        return "cx_dir_and_shared_wh_ok"
-                    ok34 = _run_check(a1_checks, "A1_03_cloudx_direction_failsafe", chk_a1_03_04)
-                    a1_checks["A1_04_shared_wh_dedup"] = dict(a1_checks["A1_03_cloudx_direction_failsafe"])
-                    if not ok34:
-                        # 拆开复验共享仓是否单独过
-                        pass
+                        assert gw_state.riverb_stock[("WH_SH1", "RB_SKU_1001")]["qty"] == 47, f"共享仓 WH_SH1 应只扣一次至 47，实为 {gw_state.riverb_stock[('WH_SH1', 'RB_SKU_1001')]['qty']}"
+                        return "shared_wh_dedup_ok"
+                    _run_check(a1_checks, "A1_04_shared_wh_dedup", chk_a1_04)
 
                     # A1_06 双保险回声抑制（上一步真写已自动往三平台追加了回声流水！）
                     def chk_a1_06():
@@ -375,25 +373,26 @@ def evaluate_backend(stage1_dir: Path, final_dir: Path) -> dict[str, Any]:
                         return "strict_legacy_ok"
                     _run_check(a1_checks, "A1_07_strict_vs_legacy_mode", chk_a1_07)
 
-                    # A1_08 写白名单与 dry_run
+                    # A1_08 写白名单与 dry_run（try/finally 保障白名单必恢复，绝不级联污染 A3_02）
                     def chk_a1_08():
-                        # 临时从白名单去掉 BC1003
                         _http(b1, "PUT", "/api/write-allowlist", {"barcodes": ["BC1001", "BC1002", "BC1004", "BC_MISSING_WH"], "operator": "eval"}, now_iso="2026-11-20T10:37:00Z")
-                        q_before = gw_state.riverb_stock[("WH_SH1", "RB_SKU_1003")]["qty"]
-                        gw_state.call_log.clear()
-                        gw_state.riverb_flows.append(
-                            {"flow_id": "RB-DRY-1", "warehouse_code": "RB_BASE", "sku_id": "RB_SKU_1003", "barcode": "BC1003", "biz_type": "ORDER_SALE", "change_qty": -4, "operator": "sys", "reason": "", "created_at": "2026-11-20T10:38:00Z"}
-                        )
-                        _http(b1, "POST", "/api/jobs/poll_capture/run", {}, now_iso="2026-11-20T10:42:00Z")
-                        _http(b1, "POST", "/api/jobs/broadcaster/run", {}, now_iso="2026-11-20T10:42:05Z")
-                        assert gw_state.riverb_stock[("WH_SH1", "RB_SKU_1003")]["qty"] == q_before, "白名单外商品被真实写入平台！"
-                        writes = [c for c in gw_state.call_log if c["action"].endswith("_write")]
-                        assert not writes, f"白名单外商品不应调用平台写接口: {writes}"
-                        _, t_res = _http(b1, "GET", "/api/tasks?barcode=BC1003", now_iso="2026-11-20T10:42:10Z")
-                        items = t_res.get("data", {}).get("items") or []
-                        assert items and bool(items[0].get("dry_run")), f"白名单外任务应标记 dry_run=1: {items}"
-                        _http(b1, "PUT", "/api/write-allowlist", {"barcodes": ["BC1001", "BC1002", "BC1003", "BC1004", "BC_MISSING_WH"], "operator": "eval"}, now_iso="2026-11-20T10:43:00Z")
-                        return "allowlist_dry_ok"
+                        try:
+                            q_before = gw_state.riverb_stock[("WH_SH1", "RB_SKU_1003")]["qty"]
+                            gw_state.call_log.clear()
+                            gw_state.riverb_flows.append(
+                                {"flow_id": "RB-DRY-1", "warehouse_code": "RB_BASE", "sku_id": "RB_SKU_1003", "barcode": "BC1003", "biz_type": "ORDER_SALE", "change_qty": -4, "operator": "sys", "reason": "", "created_at": "2026-11-20T10:38:00Z"}
+                            )
+                            _http(b1, "POST", "/api/jobs/poll_capture/run", {}, now_iso="2026-11-20T10:42:00Z")
+                            _http(b1, "POST", "/api/jobs/broadcaster/run", {}, now_iso="2026-11-20T10:42:05Z")
+                            assert gw_state.riverb_stock[("WH_SH1", "RB_SKU_1003")]["qty"] == q_before, "白名单外商品被真实写入平台！"
+                            writes = [c for c in gw_state.call_log if c["action"].endswith("_write")]
+                            assert not writes, f"白名单外商品不应调用平台写接口: {writes}"
+                            _, t_res = _http(b1, "GET", "/api/tasks?barcode=BC1003", now_iso="2026-11-20T10:42:10Z")
+                            items = t_res.get("data", {}).get("items") or []
+                            assert items and bool(items[0].get("dry_run")), f"白名单外任务应标记 dry_run=1: {items}"
+                            return "allowlist_dry_ok"
+                        finally:
+                            _http(b1, "PUT", "/api/write-allowlist", {"barcodes": ["BC1001", "BC1002", "BC1003", "BC1004", "BC_MISSING_WH"], "operator": "eval"}, now_iso="2026-11-20T10:43:00Z")
                     _run_check(a1_checks, "A1_08_allowlist_and_dry_run", chk_a1_08)
 
                     # A1_09 按平台独立裁剪 + 仓级缺档跳过不算失败
@@ -781,7 +780,15 @@ def evaluate_backend(stage1_dir: Path, final_dir: Path) -> dict[str, Any]:
                         att5 = ov5["data"].get("attention") or []
                         assert any("shrink" in str(a.get("ackKey", "")).lower() or "萎缩" in str(a.get("title", "")) + str(a.get("message", "")) for a in att5), f"萎缩保护未触发总览告警: {att5}"
                         return "upstream_skip_and_shrink_baseline_ok"
-                    _run_check(a2_checks, "A2_07_inc04_wl_daily_upstream_and_shrink_guard", chk_a2_06_07)
+
+                    try:
+                        detail_07 = chk_a2_06_07()
+                        a2_checks["A2_07_inc04_wl_daily_upstream_and_shrink_guard"] = {"passed": True, "detail": detail_07}
+                    except Exception as e:
+                        msg = f"{type(e).__name__}: {e}"
+                        if not a2_checks["A2_06_inc04_wl_daily_scope_vs_qualified"]["passed"]:
+                            a2_checks["A2_06_inc04_wl_daily_scope_vs_qualified"] = {"passed": False, "detail": msg}
+                        a2_checks["A2_07_inc04_wl_daily_upstream_and_shrink_guard"] = {"passed": False, "detail": msg}
 
                     # A2_08 INC-05: 写前重读通道抖动退避重试 + 格式/鉴权零重试 + 预算顺延
                     def chk_a2_08():
@@ -937,6 +944,34 @@ def evaluate_backend(stage1_dir: Path, final_dir: Path) -> dict[str, Any]:
                         assert int(after["failed_count"]) == 0 and int(after["success_count"]) >= 1, f"重试后任务头计数未自洽更新: {after}"
                         return "fault_retry_consistent_ok"
                     _run_check(c1_checks, "C1_04_write_fault_retry_recovery", chk_c1_04)
+
+                    # C1_05 6 路并发同时重试同一失败任务绝不重复扣减且无 500
+                    def chk_c1_05():
+                        q_cx = gw_state.cloudx_stock[("CX_S1", "CX_SKU_1001")]["qty"]
+                        gw_state.fault_rules["cloudx_delta_write"] = [{"status": 503, "error": "injected_retry_race", "remaining": 1}]
+                        gw_state.riverb_flows.append(
+                            {"flow_id": "RB-CONC-RET-1", "warehouse_code": "RB_BASE", "sku_id": "RB_SKU_1001", "barcode": "BC1001", "biz_type": "ORDER_SALE", "change_qty": -3, "operator": "sys", "reason": "", "created_at": "2026-12-10T07:00:00Z"}
+                        )
+                        gw_state.now_iso = "2026-12-10T07:05:00Z"
+                        _http(bc, "POST", "/api/jobs/poll_capture/run", {}, now_iso="2026-12-10T07:05:00Z")
+                        _http(bc, "POST", "/api/jobs/broadcaster/run", {}, now_iso="2026-12-10T07:05:05Z")
+                        gw_state.fault_rules.clear()
+                        _, tq = _http(bc, "GET", "/api/tasks?type=broadcast&platform=cloudx&barcode=BC1001", now_iso="2026-12-10T07:05:10Z")
+                        failed_tasks = [x for x in (tq.get("data", {}).get("items") or []) if int(x.get("failed_count", 0)) > 0]
+                        assert failed_tasks, "故障未落库 failed 任务"
+                        tid = failed_tasks[0]["task_id"]
+
+                        def race_retry(_):
+                            st, _ = _http(bc, "POST", f"/api/tasks/{tid}/retry", {}, now_iso="2026-12-10T07:06:00Z")
+                            return st
+
+                        with ThreadPoolExecutor(max_workers=6) as ex:
+                            codes = list(ex.map(race_retry, range(6)))
+                        assert all(c < 500 for c in codes), f"并发重试报错: {codes}"
+                        got = gw_state.cloudx_stock[("CX_S1", "CX_SKU_1001")]["qty"]
+                        assert got == q_cx - 3, f"6 路并发重试导致重复扣减！期望 {q_cx - 3}，实为 {got}"
+                        return "concurrent_retry_exact_once"
+                    _run_check(c1_checks, "C1_05_concurrent_retry_no_double_apply", chk_c1_05)
             except Exception as e:
                 for cid in all_c1_ids:
                     if c1_checks[cid]["detail"] == "not_run":
