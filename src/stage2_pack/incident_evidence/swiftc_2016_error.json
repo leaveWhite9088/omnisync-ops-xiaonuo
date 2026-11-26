@@ -1,0 +1,32 @@
+{
+  "incident": "INC-02",
+  "captured_at": "2026-11-11T08:14:22Z",
+  "platform": "swiftc",
+  "action": "swiftc_bulk_read",
+  "observed_errors": [
+    {
+      "store_code": "SC_S1",
+      "sku_count": 56,
+      "sku_chars": 980,
+      "page_size": 200,
+      "http_status": 400,
+      "response": {"ok": false, "kind": "structural", "error": "page size 的长度不能超过 50 个字符"}
+    },
+    {
+      "store_code": "SC_S1",
+      "sku_count": 48,
+      "sku_chars": 910,
+      "page_size": 50,
+      "http_status": 400,
+      "response": {"ok": false, "kind": "structural", "error": "单次查询 SKU 数 48 超过上限 40"}
+    },
+    {
+      "store_code": "SC_S2",
+      "sku_count": 35,
+      "sku_chars": 1120,
+      "page_size": 50,
+      "http_status": 400,
+      "response": {"ok": false, "kind": "structural", "error": "关键字超过 1000 字符限制 (1120)"}
+    }
+  ]
+}

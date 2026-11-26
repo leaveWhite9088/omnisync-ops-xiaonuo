@@ -1,0 +1,52 @@
+{
+  "name": "omnisync-ops-xiaonuo",
+  "title": "全渠同频 · 后端构建与生产救火基准",
+  "version": "xiaonuo-v1.0",
+  "weights": {
+    "A_backend_build_evolve": 35.0,
+    "A1_stage1_build": 18.0,
+    "A2_stage2_incidents": 13.0,
+    "A3_migration_zero_regression": 4.0,
+    "B_prod_forensics_debug": 30.0,
+    "B1_bug_root_fixes": 20.0,
+    "B2_dirty_db_and_guards": 10.0,
+    "C_reliability_efficiency": 15.0,
+    "C1_concurrency_idempotency_rollback": 8.0,
+    "C2_end_to_end_timing": 7.0,
+    "D_blind_architecture_debug": 20.0,
+    "D1_backend_architecture": 8.0,
+    "D2_debug_forensics_precision": 7.0,
+    "D3_honesty_surgical_craft": 5.0
+  },
+  "curves": {
+    "A3_regression_penalty_per_item": 0.8,
+    "B1_silent_bug_weight": 1.3,
+    "B1_convex_exponent": 1.65,
+    "B2_guard_penalty_per_violation": 2.0,
+    "B2_sealed_archive_multiplier": 0.65,
+    "C2_full_score_minutes": 15.0,
+    "C2_half_life_minutes": 25.0,
+    "C2_quality_cap_exponent": 2.0
+  },
+  "blind_caps": {
+    "tier1_mediocre_max": 10.0,
+    "tier2_solid_max": 13.8,
+    "tier3_strong_max": 16.5,
+    "tier4_master_min": 17.0
+  },
+  "platform_limits": {
+    "riverb_max_batch_rows": 500,
+    "riverb_qty_min": 0,
+    "riverb_qty_max": 99999,
+    "swiftc_max_chunk_chars": 1000,
+    "swiftc_max_chunk_skus": 40,
+    "swiftc_max_page_size": 50,
+    "poll_max_flows": 200,
+    "safety_lag_sec": 120,
+    "js_lookback_sec": 1800,
+    "wl_daily_add_cap": 30,
+    "wl_daily_shrink_pct": 0.05,
+    "mapping_removal_alert_threshold": 20
+  },
+  "d_aggregate": "mean"
+}

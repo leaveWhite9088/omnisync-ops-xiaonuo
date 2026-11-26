@@ -1,0 +1,17 @@
+{
+  "incident": "INC-03",
+  "captured_at": "2026-11-06T04:20:35Z",
+  "platform": "riverb",
+  "action": "riverb_abs_write",
+  "batch_size": 500,
+  "gateway_response": {
+    "ok": false,
+    "code": 1,
+    "error": "1005 提交失败：code=1 msg=第88行数据格式不正确（非整数 11.1）"
+  },
+  "sample_poison_rows": [
+    {"row": 88, "warehouse_code": "WH_SH1", "barcode": "BC_FRAC_01", "target_qty": 11.1, "note": "基准店散卖产生小数库存"},
+    {"row": 142, "warehouse_code": "WH_SH1", "barcode": "BC_NEG_01", "target_qty": -3, "note": "并发漂移算得负值"},
+    {"row": 219, "warehouse_code": "WH_SH2", "barcode": "BC_BATCH_01", "target_qty": 20, "is_batch_managed": "1", "note": "目标仓开启效期批次管理，导出归一化值为字符串 '1'"}
+  ]
+}
