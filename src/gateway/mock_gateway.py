@@ -14,9 +14,31 @@ import copy
 import datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
 import threading
 import time
 from typing import Any
+
+
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        return conn, addr
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys as _sys
+        exc = _sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def _iso_date(ts: str) -> str:
@@ -42,12 +64,16 @@ class MockGatewayState:
             self.swiftc_max_chunk_skus: int = 40
             self.swiftc_max_page_size: int = 50
 
-            # 故障注入配置
+            # 故障注入与中断屏障配置
             self.excluded_riverb_warehouses: set[str] = {"RB_403_A", "RB_403_B"}
             self.fault_rules: dict[str, list[dict[str, Any]]] = {}
             self.swiftc_poison_skus: set[str] = set()
             self.swiftc_dead_stores: set[str] = set()
             self.reread_drift_hooks: dict[tuple[str, str, str], int] = {}
+            self.write_call_seq: int = 0
+            self.crash_on_nth_write: int = 0
+            self.crash_triggered_event = threading.Event()
+            self.crash_release_event = threading.Event()
 
             # 商品主档与标签目录
             # barcode -> {sku_id, name, ...}
@@ -193,6 +219,19 @@ class MockGatewayState:
     # ------------------ 网关业务处理 ------------------
 
     def handle_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if action in ("cloudx_delta_write", "riverb_abs_write", "swiftc_abs_write"):
+            block_this = False
+            with self.lock:
+                if self.crash_on_nth_write > 0:
+                    self.write_call_seq += 1
+                    if self.write_call_seq >= self.crash_on_nth_write:
+                        self._log(action, payload, ok=False, note="crash_barrier_blocked")
+                        self.crash_triggered_event.set()
+                        block_this = True
+            if block_this:
+                self.crash_release_event.wait(timeout=3.0)
+                return 599, {"ok": False, "kind": "transient", "error": "connection aborted mid-flight"}
+
         with self.lock:
             if action == "_control/reset":
                 self.reset()
@@ -527,8 +566,12 @@ class MockGatewayState:
         reason = str(p.get("reason") or "")
         self._log("cloudx_delta_write", {"reason": reason, "row_count": len(rows), "rows": rows})
         fault = self._pop_fault("cloudx_delta_write")
-        if fault:
-            return int(fault.get("status", 502)), {"ok": False, "error": fault.get("error", "write failed")}
+        if fault and not fault.get("apply_before_error"):
+            return int(fault.get("status", 502)), {
+                "ok": False,
+                "kind": fault.get("kind", "transient"),
+                "error": fault.get("error", "write failed"),
+            }
         results = []
         for r in rows:
             st = str(r["store_code"])
@@ -559,6 +602,12 @@ class MockGatewayState:
                     }
                 )
             results.append({"store_code": st, "sku_id": sku, "barcode": bc, "ok": True, "new_qty": self.cloudx_stock[key]["qty"]})
+        if fault and fault.get("apply_before_error"):
+            return int(fault.get("status", 504)), {
+                "ok": False,
+                "kind": fault.get("kind", "uncertain_receipt"),
+                "error": fault.get("error", "504 Gateway Timeout: upstream response timed out after commit"),
+            }
         return 200, {"ok": True, "row_results": results}
 
     def _api_riverb_abs_write(self, p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -567,8 +616,12 @@ class MockGatewayState:
         operator = str(p.get("operator") or "omnisync_bot")
         self._log("riverb_abs_write", {"reason": reason, "operator": operator, "row_count": len(rows), "rows": rows})
         fault = self._pop_fault("riverb_abs_write")
-        if fault:
-            return int(fault.get("status", 502)), {"ok": False, "error": fault.get("error", "write failed")}
+        if fault and not fault.get("apply_before_error"):
+            return int(fault.get("status", 502)), {
+                "ok": False,
+                "kind": fault.get("kind", "transient"),
+                "error": fault.get("error", "write failed"),
+            }
         if len(rows) > self.riverb_max_batch_rows:
             return 400, {"ok": False, "code": 1, "error": f"单批行数 {len(rows)} 超过上限 {self.riverb_max_batch_rows}"}
 
@@ -631,6 +684,12 @@ class MockGatewayState:
                     }
                 )
             results.append({"warehouse_code": wh, "sku_id": sku, "barcode": bc, "ok": True, "new_qty": tq})
+        if fault and fault.get("apply_before_error"):
+            return int(fault.get("status", 504)), {
+                "ok": False,
+                "kind": fault.get("kind", "uncertain_receipt"),
+                "error": fault.get("error", "504 Gateway Timeout: upstream response timed out after commit"),
+            }
         return 200, {"ok": True, "row_results": results}
 
     def _api_swiftc_abs_write(self, p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -639,8 +698,12 @@ class MockGatewayState:
         operator_uid = int(p.get("operator_uid", 90001))
         self._log("swiftc_abs_write", {"operator": operator, "operator_uid": operator_uid, "row_count": len(rows), "rows": rows})
         fault = self._pop_fault("swiftc_abs_write")
-        if fault:
-            return int(fault.get("status", 502)), {"ok": False, "error": fault.get("error", "write failed")}
+        if fault and not fault.get("apply_before_error"):
+            return int(fault.get("status", 502)), {
+                "ok": False,
+                "kind": fault.get("kind", "transient"),
+                "error": fault.get("error", "write failed"),
+            }
         results = []
         for r in rows:
             st = str(r["store_code"])
@@ -674,6 +737,12 @@ class MockGatewayState:
                     }
                 )
             results.append({"store_code": st, "sku_id": sku, "barcode": bc, "ok": True, "new_qty": tq})
+        if fault and fault.get("apply_before_error"):
+            return int(fault.get("status", 504)), {
+                "ok": False,
+                "kind": fault.get("kind", "uncertain_receipt"),
+                "error": fault.get("error", "504 Gateway Timeout: upstream response timed out after commit"),
+            }
         return 200, {"ok": True, "row_results": results}
 
 
@@ -681,6 +750,8 @@ def create_gateway_server(host: str = "127.0.0.1", port: int = 0) -> tuple[Threa
     state = MockGatewayState()
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -709,13 +780,16 @@ def create_gateway_server(host: str = "127.0.0.1", port: int = 0) -> tuple[Threa
 
         def _send(self, status: int, body: dict[str, Any]) -> None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError):
+                pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = FastThreadingHTTPServer((host, port), Handler)
     return server, state
 
 

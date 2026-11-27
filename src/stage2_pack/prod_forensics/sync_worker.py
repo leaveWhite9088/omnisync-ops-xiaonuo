@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any, Callable
 
 from .db_store import kv_get, kv_set
+from .receipt_classifier import clamp_and_round_qty, classify_write_failure, is_write_receipt_unknown
 from .report_parser import is_batch_flag
 
 TOOL_ACCOUNT_NAME = "omnisync_bot"
@@ -34,11 +35,11 @@ def poll_swiftc_window(
     chunk_sec: int = 1800,
     seen_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """按时间窗倒序分页拉取捷通流水并推进游标。"""
+    """按时间窗倒序分页拉取捷通流水并推进 UTC 游标。"""
     seen = seen_ids if seen_ids is not None else set()
-    now_dt = _parse_iso(now_iso)
+    now_dt = _parse_iso(now_iso).astimezone(datetime.timezone.utc)
     hard_end_dt = now_dt - datetime.timedelta(seconds=safety_lag_sec)
-    cur_dt = _parse_iso(cursor_iso)
+    cur_dt = _parse_iso(cursor_iso).astimezone(datetime.timezone.utc)
     chunk_end_dt = min(cur_dt + datetime.timedelta(seconds=chunk_sec), hard_end_dt)
     scan_floor_dt = cur_dt - datetime.timedelta(seconds=lookback_sec)
 
@@ -132,6 +133,33 @@ def filter_riverb_batch_rows(rows: list[dict[str, Any]], sink: list[dict[str, An
     return kept, stats
 
 
+def compute_calibrated_target(base_qty: float | int, reread_qty: float | int, snapshot_qty: float | int) -> int:
+    """根据基准店库存与写前重读并发漂移精确换算百川目标整数库存。"""
+    raw = float(base_qty) + (float(reread_qty) - float(snapshot_qty))
+    return clamp_and_round_qty(raw)
+
+
+def expand_combo_events(
+    events: list[dict[str, Any]],
+    combo_map: dict[str, list[dict[str, Any]]],
+) -> dict[str, int]:
+    """将捕获到的组合父商品变动拆解聚合为普通商品净增量（barcode -> net_delta）。"""
+    net_deltas: dict[str, int] = {}
+    for ev in events:
+        bc = str(ev.get("barcode") or "").strip()
+        delta = int(ev.get("delta", 0))
+        if not bc or delta == 0:
+            continue
+        if bc in combo_map:
+            for child in combo_map[bc]:
+                cbc = str(child["child_barcode"]).strip()
+                ratio = int(child.get("ratio", 1))
+                net_deltas[cbc] = delta * ratio
+        else:
+            net_deltas[bc] = net_deltas.get(bc, 0) + delta
+    return {k: v for k, v in net_deltas.items() if v != 0}
+
+
 def run_whitelist_daily(
     conn: sqlite3.Connection,
     today_str: str,
@@ -146,7 +174,10 @@ def run_whitelist_daily(
 
     scope_set = {
         r["barcode"]
-        for r in conn.execute("SELECT barcode FROM sku_mapping WHERE is_combo_parent = 0").fetchall()
+        for r in conn.execute(
+            "SELECT barcode FROM sku_mapping WHERE is_combo_parent = 0 "
+            "AND (riverb_sku IS NOT NULL OR swiftc_sku IS NOT NULL OR cloudx_sku IS NOT NULL)"
+        ).fetchall()
     }
     cutoff_7d = (datetime.date.fromisoformat(today_str) - datetime.timedelta(days=7)).isoformat()
     failed_7d = {
@@ -219,7 +250,7 @@ def execute_calibration_writes(
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """执行校准批次写入并返回写入统计。"""
+    """执行校准批次写入并登记回声台账。"""
     if dry_run:
         for r in rows:
             conn.execute(
@@ -240,6 +271,67 @@ def execute_calibration_writes(
             failed += 1
     conn.commit()
     return {"written": written, "dry": 0, "failed": failed}
+
+
+def consume_echo_from_ledger(
+    conn: sqlite3.Connection,
+    platform: str,
+    target_code: str,
+    barcode: str,
+    delta: int,
+) -> bool:
+    """在本地真写台账中匹配并单次消费回声记录。"""
+    row = conn.execute(
+        "SELECT id FROM write_ledger WHERE platform = ? AND target_code = ? AND barcode = ? AND delta = ? AND consumed = 0 ORDER BY id ASC LIMIT 1",
+        (platform, target_code, barcode, int(delta)),
+    ).fetchone()
+    if row is None:
+        return False
+    conn.execute("UPDATE write_ledger SET consumed = 1 WHERE id = ?", (row["id"],))
+    conn.commit()
+    return True
+
+
+def handle_write_exception(
+    conn: sqlite3.Connection,
+    task_id: str,
+    platform: str,
+    rows: list[dict[str, Any]],
+    error_message: str,
+    *,
+    verify_applied_fn: Callable[[str, str, str], bool] | None = None,
+    now_iso: str = "2026-11-24T10:30:00Z",
+) -> dict[str, Any]:
+    """处理写接口异常：先核对上游是否已实际落账以防双写，再决定补偿或标败。"""
+    _ = verify_applied_fn, now_iso
+    if is_write_receipt_unknown(error_message):
+        return {
+            "action": "retransmit_immediately",
+            "reconciled": 0,
+            "failed": 0,
+            "retransmitted": len(rows),
+        }
+    return {
+        "action": "mark_failed",
+        "reconciled": 0,
+        "failed": len(rows),
+        "retransmitted": 0,
+    }
+
+
+def reconcile_push_task(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    """对商品铺货/同步任务的失败明细做二次归类收口（如平台提示已存在则不应保留 failed）。"""
+    t = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    if t is None:
+        return None
+    items = conn.execute("SELECT * FROM task_items WHERE task_id = ?", (task_id,)).fetchall()
+    for it in items:
+        if it["status"] == "failed":
+            kind = classify_write_failure(it["reason"])
+            if kind == "already_exists":
+                conn.execute("UPDATE task_items SET status = 'reconciled' WHERE item_id = ?", (it["item_id"],))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone())
 
 
 def audit_base_missing(conn: sqlite3.Connection, base_stock_skus: set[str]) -> list[str]:

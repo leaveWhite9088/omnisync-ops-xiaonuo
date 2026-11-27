@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""客观计分公式引擎（metrics.py · xiaonuo-v2.0）。"""
+"""客观计分公式引擎（metrics.py · xiaonuo-v3.0）。"""
 from __future__ import annotations
 
 import json

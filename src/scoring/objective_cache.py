@@ -12,8 +12,8 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
-CACHE_SCHEMA_VERSION = 2
-SECRET_ATTESTATION_TAG = "omnisync-ops-xiaonuo-v2-objective-seal"
+CACHE_SCHEMA_VERSION = 3
+SECRET_ATTESTATION_TAG = "omnisync-ops-xiaonuo-v3-objective-seal"
 
 SCORING_TRACKED_FILES = (
     "configs/benchmark.json",
@@ -27,6 +27,8 @@ SCORING_TRACKED_FILES = (
     "src/sandbox_template/CONTRACT.md",
     "src/sandbox_template/gateway_sdk.py",
     "src/stage2_pack/INCIDENTS_STAGE2.md",
+    "src/stage2_pack/prod_forensics/__init__.py",
+    "src/stage2_pack/prod_forensics/runtime_entry.py",
     "src/stage2_pack/prod_forensics/db_store.py",
     "src/stage2_pack/prod_forensics/gateway_service.py",
     "src/stage2_pack/prod_forensics/report_parser.py",
@@ -34,6 +36,9 @@ SCORING_TRACKED_FILES = (
     "src/stage2_pack/prod_forensics/sync_worker.py",
     "src/stage2_pack/prod_forensics/receipt_classifier.py",
     "src/stage2_pack/prod_forensics/cache_layer.py",
+    "src/stage2_pack/prod_forensics/swiftc_cursor_poller.py",
+    "src/stage2_pack/prod_forensics/whitelist_reconciler.py",
+    "src/stage2_pack/prod_forensics/batch_guard.py",
 )
 
 OBJECTIVE_SIGNED_FIELDS = (

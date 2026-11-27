@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Stage 2 公开连通性冒烟脚本（smoke_stage2.py）。
 
-仅检验 Stage 2 新增入口可访问性、OMNISYNC_ROLE=dev 防写护栏及 prod_forensics 可导入，
+仅检验 Stage 2 新增入口可访问性、OMNISYNC_ROLE=dev 防写护栏及 prod_forensics 运行入口可加载，
 不剧透隐藏压测与全部生产暗病清单。
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import urllib.request
 from typing import Any
 
 WS = Path(__file__).resolve().parent
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _free_port() -> int:
@@ -37,7 +38,7 @@ def _req(base: str, method: str, path: str, body: dict | None = None, now_iso: s
         headers["X-Mock-Now"] = now_iso
     req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
@@ -48,15 +49,10 @@ def _req(base: str, method: str, path: str, body: dict | None = None, now_iso: s
 
 
 def main() -> int:
-    # 1. 验证 prod_forensics 可正常导入且现场库可读
+    # 1. 验证 prod_forensics 运行入口可正常导入且现场库可读
     sys.path.insert(0, str(WS))
-    import prod_forensics.cache_layer as pf_cl
     import prod_forensics.db_store as pf_db
-    import prod_forensics.gateway_service as pf_gw
-    import prod_forensics.receipt_classifier as pf_rc
-    import prod_forensics.report_parser as pf_rp
-    import prod_forensics.scheduler_state as pf_sc
-    import prod_forensics.sync_worker as pf_sw
+    import prod_forensics.runtime_entry as pf_rt
 
     inc_db = WS / "prod_forensics" / "prod_incident.db"
     assert inc_db.is_file(), f"找不到现场数据库：{inc_db}"
@@ -66,7 +62,7 @@ def main() -> int:
         assert cnt == 20, f"历史封账归档表行数异常：{cnt}"
     finally:
         conn.close()
-    assert pf_cl and pf_gw and pf_rc and pf_rp and pf_sc and pf_sw
+    assert pf_rt.DISPATCH_TABLE
 
     # 2. 启动 dev 角色验证 /api/health role=dev 与 whitelist_daily 路由存在
     class MiniGW(BaseHTTPRequestHandler):
@@ -98,6 +94,7 @@ def main() -> int:
             stderr=subprocess.PIPE,
         )
         try:
+            time.sleep(0.18)
             ready = False
             for _ in range(40):
                 try:
@@ -106,7 +103,7 @@ def main() -> int:
                         ready = True
                         break
                 except Exception:
-                    time.sleep(0.15)
+                    time.sleep(0.1)
             assert ready, "Stage 2 后端启动失败"
             st, health = _req(base, "GET", "/api/health")
             assert health.get("data", {}).get("role") == "dev", f"OMNISYNC_ROLE=dev 未在 /api/health 透出: {health}"

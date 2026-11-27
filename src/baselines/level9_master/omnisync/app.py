@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Level-9 Master 参考实现 — HTTP 运维服务层（omnisync/app.py）。"""
+"""Level-9 Master 参考实现 — HTTP 运维服务层（omnisync/app.py · xiaonuo-v3.0）。"""
 from __future__ import annotations
 
 import argparse
@@ -7,12 +7,34 @@ import datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import socket
 import urllib.parse
 from typing import Any
 
 from gateway_sdk import GatewayClient
 from .db import DBManager
 from .engine import SyncEngine
+
+
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        conn, addr = super().get_request()
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        return conn, addr
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys as _sys
+        exc = _sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def _utc_now() -> str:
@@ -32,6 +54,8 @@ def create_server(
     engine = SyncEngine(db, gw, role=eff_role)
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -129,10 +153,14 @@ def create_server(
                 if path == "/api/tasks":
                     clauses = ["1=1"]
                     params: list[Any] = []
-                    for col, qk in (("type", "type"), ("status", "status"), ("platform", "platform"), ("barcode", "barcode"), ("trigger", "trigger")):
+                    for col, qk in (("type", "type"), ("status", "status"), ("platform", "platform"), ("trigger", "trigger")):
                         if qs.get(qk):
-                            clauses.append(f"{col} = ?")
+                            clauses.append(f"tasks.{col} = ?")
                             params.append(qs[qk])
+                    if qs.get("barcode"):
+                        bc_q = qs["barcode"]
+                        clauses.append("(tasks.barcode = ? OR EXISTS (SELECT 1 FROM task_items ti WHERE ti.task_id = tasks.task_id AND ti.barcode = ?))")
+                        params.extend([bc_q, bc_q])
                     with db.lock:
                         conn = db.connect()
                         try:
@@ -321,7 +349,7 @@ def create_server(
             except Exception as e:
                 return self._err(500, str(e))
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return FastThreadingHTTPServer((host, port), Handler)
 
 
 def main() -> int:

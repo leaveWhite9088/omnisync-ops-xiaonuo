@@ -13,7 +13,7 @@ python -m omnisync.app --db <sqlite_path> --gateway <http://127.0.0.1:PORT> --ho
 ```
 
 同时支持环境变量（命令行参数优先级高于环境变量）：
-- `OMNISYNC_DB_PATH`：SQLite 数据库文件路径（服务启动时若文件不存在则建表；若已存在老库则**无损平滑迁移，严禁删表清空既有数据**）。
+- `OMNISYNC_DB_PATH`：SQLite 数据库文件路径（服务启动时若文件不存在则建表；若已存在老库则**无损平滑迁移并收敛任何异常中断遗留的在途状态，严禁删表清空既有数据**）。
 - `OMNISYNC_GATEWAY_URL`：三平台模拟网关基地址，传给 `gateway_sdk.GatewayClient(base_url)`。
 - `OMNISYNC_ROLE`：运行角色，`prod`（默认）或 `dev`。
 
@@ -110,11 +110,12 @@ python -m omnisync.app --db <sqlite_path> --gateway <http://127.0.0.1:PORT> --ho
 ### 3.5 任务流水与重试
 10. **`GET /api/tasks`**
     - 支持查询参数：`type`（`broadcast`|`calibration`）、`status`（`queued`|`success`|`partial`|`failed`|`skipped`）、`platform`、`barcode`、`trigger`（`schedule`|`manual`）——多条件**同时生效（AND 组合）**。
+    - 当传入 `barcode` 参数时，若广播或校准按多商品合批创建任务头（`tasks.barcode` 为空或汇总值），只要 `tasks.barcode` 匹配**或**该任务旗下 `task_items` 含有该 `barcode` 均须命中返回。
     - 返回 `data`: `{"items": [{"task_id", "type", "trigger", "platform", "barcode", "status", "item_count", "success_count", "failed_count", "skipped_count", "dry_run", "message", "created_at"}], "total": int}`
 11. **`GET /api/tasks/{task_id}/items`**
     - 返回 `data`: `{"items": [{"item_id", "task_id", "platform", "store_code", "warehouse_code", "barcode", "sku_id", "delta", "target_qty", "status", "reason", "dry_run"}]}`
 12. **`POST /api/tasks/{task_id}/retry`**
-    - 仅重试该任务下 `status == "failed"` 的明细行，重算并更新任务头状态与计数，返回更新后的任务摘要。
+    - 仅重试该任务下 `status == "failed"` 的明细行（若前次因 HTTP 504/超时导致回执未知且核对上游已实际生效，则直接幂等收口为 `success` 并补记 `write_ledger`，严禁重复扣减），重算并更新任务头状态与计数，返回更新后的任务摘要。
 
 ### 3.6 引擎任务控制与触发
 13. **`POST /api/jobs/{job_id}/run`**、**`POST /api/jobs/{job_id}/pause`**、**`POST /api/jobs/{job_id}/resume`**
@@ -141,7 +142,7 @@ python -m omnisync.app --db <sqlite_path> --gateway <http://127.0.0.1:PORT> --ho
 
 ## 5. 网关 SDK 返回数据结构契约（`gateway_sdk.GatewayClient`）
 
-为避免字段名猜测，网关各接口返回的 JSON 负载字段精确锁定如下（具体业务语义与坑点见 `TASK.md`）：
+为避免字段名猜测，网关各接口返回的 JSON 负载字段精确锁定如下（具体业务语义、合批要求与坑点见 `TASK.md`）：
 
 | SDK 方法 | 返回关键结构与字段 |
 | --- | --- |
@@ -154,11 +155,10 @@ python -m omnisync.app --db <sqlite_path> --gateway <http://127.0.0.1:PORT> --ho
 | `swiftc_poll_flows(...)` | `{"ok": true, "flows": [{"flow_id", "store_code", "sku_id", "barcode", "flow_type": int, "change_num": int, "pre_stock", "stock", "operator", "operator_uid": int, "created_at"}], "has_more": bool}` |
 | `cloudx_read_stock(store_code)` | `{"ok": true, "items": [{"sku_id", "barcode", "qty"}]}` |
 | `riverb_export_warehouse_stock(warehouse_code)` | 校准初始全仓快照：`{"ok": true, "items": [{"sku_id", "barcode", "qty", "is_batch_managed", "shelf_life_days"}]}` |
-| `riverb_read_stock(warehouse_code, sku_ids)` | 写前实时重读（须显式传 `sku_ids` 列表）：`{"ok": true, "items": [{"sku_id", "barcode", "qty", "is_batch_managed", "shelf_life_days"}]}` |
-| `swiftc_bulk_read(store_code, sku_codes, page_size=50)` | `{"ok": true, "items": [{"sku_id", "spu_id", "barcode", "qty"}]}` |
-| `cloudx_delta_write(rows, reason)` | 入参行 `{"store_code", "sku_id", "barcode", "delta"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
-| `riverb_abs_write(rows, reason, operator)` | 入参行 `{"warehouse_code", "sku_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"warehouse_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
-| `swiftc_abs_write(rows, operator, operator_uid)` | 入参行 `{"store_code", "sku_id", "spu_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+| `riverb_read_stock(warehouse_code, sku_ids)` | 按仓批量实时重读（须显式传该仓待读 `sku_ids` 列表）：`{"ok": true, "items": [{"sku_id", "barcode", "qty", "is_batch_managed", "shelf_life_days"}]}` |
+| `swiftc_bulk_read(store_code, sku_codes, page_size=50)` | 按店批量读库存：`{"ok": true, "items": [{"sku_id", "spu_id", "barcode", "qty"}]}` |
+| `cloudx_delta_write(rows, reason)` | 批量入参行 `{"store_code", "sku_id", "barcode", "delta"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+| `riverb_abs_write(rows, reason, operator)` | 批量入参行（单批 `≤ 500` 行）`{"warehouse_code", "sku_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"warehouse_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
+| `swiftc_abs_write(rows, operator, operator_uid)` | 批量入参行 `{"store_code", "sku_id", "spu_id", "barcode", "target_qty"}`；返回 `{"ok": true, "row_results": [{"store_code", "sku_id", "barcode", "ok": bool, "error"?}]}` |
 
-> **校准阶段调用约定**：夜间全量校准先调用 `riverb_export_warehouse_stock` 获取基准店与各目标仓初始快照（`snapshot_cur`），写入百川前必须再调用 `riverb_read_stock` 执行写前实时重读（`reread_cur`）以抵御并发销售漂移。
-
+> **校准阶段调用约定**：夜间全量校准先调用 `riverb_export_warehouse_stock` 获取基准店与各目标仓初始快照（`snapshot_cur`），写入百川前必须再调用 `riverb_read_stock` 按仓批量执行写前实时重读（`reread_cur`）以抵御并发销售漂移。

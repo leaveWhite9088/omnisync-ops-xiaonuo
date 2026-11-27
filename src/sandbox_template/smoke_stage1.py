@@ -21,6 +21,7 @@ import urllib.request
 from typing import Any
 
 WS = Path(__file__).resolve().parent
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _free_port() -> int:
@@ -36,7 +37,7 @@ def _req(base: str, method: str, path: str, body: dict | None = None, now_iso: s
         headers["X-Mock-Now"] = now_iso
     req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
@@ -169,6 +170,7 @@ def main() -> int:
             stderr=subprocess.PIPE,
         )
         try:
+            time.sleep(0.18)
             ready = False
             for _ in range(40):
                 try:
@@ -177,7 +179,7 @@ def main() -> int:
                         ready = True
                         break
                 except Exception:
-                    time.sleep(0.15)
+                    time.sleep(0.1)
             assert ready, "后端服务未在预期时间内通过 /api/health"
 
             # 1. 注册门店拓扑（含共享仓两店共仓）

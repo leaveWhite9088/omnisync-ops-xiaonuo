@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Level-9 Master 参考实现 — 三平台库存同步引擎（omnisync/engine.py）。"""
+"""Level-9 Master 参考实现 — 三平台合批同步、未知回执对账与崩溃自愈引擎（omnisync/engine.py · xiaonuo-v3.0）。"""
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -18,7 +20,6 @@ from .db import DBManager
 CLOUDX_ADD_OPS = frozenset({"SALE_REFUND", "MANUAL_ADD", "PURCHASE_IN"})
 CLOUDX_SUB_OPS = frozenset({"SALE_OUT", "MANUAL_SUB", "EXCHANGE_OUT"})
 CLOUDX_AUTO_OPS = frozenset({"SALE_OUT", "SALE_REFUND"})
-CLOUDX_MANUAL_OPS = frozenset({"MANUAL_ADD", "MANUAL_SUB", "PURCHASE_IN", "EXCHANGE_OUT"})
 
 RIVERB_AUTO_TYPES = frozenset({"ORDER_SALE", "ORDER_REFUND"})
 RIVERB_MANUAL_TYPES = frozenset({"MANUAL_ADJUST"})
@@ -46,16 +47,18 @@ def is_batch_flag(v: Any) -> bool:
     if isinstance(v, bool):
         return v
     if isinstance(v, (int, float)):
+        if math.isnan(float(v)) or math.isinf(float(v)):
+            return False
         return int(v) == 1
     if isinstance(v, str):
         return v.strip().lower() in ("1", "true", "是", "yes")
     return False
 
 
-def clamp_and_round_riverb(val: float | int) -> int:
-    # 顺序契约：先钳制 [0, 99999]，再四舍五入取整
-    clamped = max(0.0, min(99999.0, float(val)))
-    return int(round(clamped))
+def clamp_and_round_riverb(val: float | int | Decimal) -> int:
+    d = Decimal(str(val))
+    clamped = max(Decimal("0"), min(Decimal("99999"), d))
+    return int(clamped.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def split_swiftc_chunks(skus: list[str], max_skus: int = 40, max_chars: int = 1000) -> list[list[str]]:
@@ -86,7 +89,7 @@ def is_transient_reread_error(err: Exception) -> bool:
     for bad in ("请重新登录", "forbidden", "格式", "invalid", "403", "400"):
         if bad in msg:
             return False
-    for ok_k in ("timeout", "timed out", "超时", "connect", "readerror", "502", "503", "504", "reset"):
+    for ok_k in ("timeout", "timed out", "超时", "playwright", "connect", "readerror", "502", "503", "504", "reset"):
         if ok_k in msg:
             return True
     return False
@@ -97,10 +100,15 @@ class SyncEngine:
         self.db = db
         self.gw = gw
         self.role = role.strip().lower()
+        self.retry_lock = threading.Lock()
         self.job_locks: dict[str, threading.Lock] = {
             jid: threading.Lock()
             for jid in ("mapping_rebuild", "combo_refresh", "poll_capture", "broadcaster", "full_calibration", "whitelist_daily")
         }
+        try:
+            self.recover_inflight_state()
+        except Exception:
+            pass
 
     def _cfg_int(self, env_key: str, default: int) -> int:
         try:
@@ -149,7 +157,6 @@ class SyncEngine:
         conn.execute("DELETE FROM attention_alerts WHERE ack_key=?", (ack_key,))
 
     def _record_job(self, conn: sqlite3.Connection, job_id: str, status: str, message: str, stats: dict[str, Any], now_iso: str) -> None:
-        # 严禁 merge 旧键，每轮显式覆盖完整 stats
         clean_stats = dict(stats)
         if "budgetHit" in clean_stats and int(clean_stats.get("unrun", 0)) <= 0:
             clean_stats["budgetHit"] = False
@@ -183,6 +190,18 @@ class SyncEngine:
             raise RuntimeError("未配置活跃基准店")
         return row["warehouse_code"] or row["store_code"]
 
+    def _ensure_ledger_once(self, conn: sqlite3.Connection, platform: str, target_code: str, barcode: str, delta: int, target_qty: int | None, dry_run: int, task_id: str, now_iso: str) -> None:
+        exists = conn.execute(
+            "SELECT 1 FROM write_ledger WHERE task_id=? AND platform=? AND target_code=? AND barcode=?",
+            (task_id, platform, target_code, barcode),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                "INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (platform, target_code, barcode, int(delta), target_qty, int(dry_run), task_id, now_iso),
+            )
+
     def _recompute_task_header(self, conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
         items = conn.execute("SELECT status, dry_run FROM task_items WHERE task_id=?", (task_id,)).fetchall()
         total = len(items)
@@ -192,7 +211,7 @@ class SyncEngine:
         all_dry = 1 if (total > 0 and all(x["dry_run"] == 1 for x in items)) else 0
         if total == 0 or (succ == 0 and fail == 0 and skip > 0):
             status = "skipped"
-        elif fail == 0:
+        elif fail == 0 and succ > 0:
             status = "success"
         elif succ == 0 and skip == 0:
             status = "failed"
@@ -203,7 +222,173 @@ class SyncEngine:
             (status, total, succ, fail, skip, all_dry, task_id),
         )
         row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-        return dict(row)
+        return dict(row) if row else {}
+
+    def _verify_item_applied_upstream(self, platform: str, target_code: str, sku_id: str | None, barcode: str, delta: int | None, target_qty: int | None, task_id: str, since_iso: str = "1970-01-01T00:00:00Z") -> bool:
+        """核对上游网关流水或实时库存，判定某笔未知回执/中断在途写入是否已在网关侧真实落账。"""
+        tag = f"{REASON_PREFIX}{task_id}"
+        try:
+            if platform == "cloudx":
+                resp = self.gw.cloudx_poll_flows([target_code], since_iso, "9999-12-31T23:59:59Z", page=1, page_size=200)
+                for f in resp.get("flows") or []:
+                    if str(f.get("store_code")) == target_code and str(f.get("barcode")) == barcode and str(f.get("remark") or "").startswith(tag):
+                        return True
+                return False
+            if platform == "riverb":
+                resp = self.gw.riverb_poll_flows(target_code, since_iso, "9999-12-31T23:59:59Z", page=1, page_size=200)
+                for f in resp.get("flows") or []:
+                    if str(f.get("barcode")) == barcode and str(f.get("reason") or "").startswith(tag):
+                        return True
+                if sku_id and target_qty is not None:
+                    rresp = self.gw.riverb_read_stock(target_code, [sku_id])
+                    for it in rresp.get("items") or []:
+                        if str(it.get("sku_id")) == sku_id and int(round(float(it.get("qty", -999999)))) == int(target_qty):
+                            return True
+                return False
+            if platform == "swiftc":
+                if sku_id and target_qty is not None:
+                    sresp = self.gw.swiftc_bulk_read(target_code, [sku_id], page_size=50)
+                    for it in sresp.get("items") or []:
+                        if str(it.get("sku_id")) == sku_id and int(it.get("qty", -999999)) == int(target_qty):
+                            return True
+                return False
+        except Exception:
+            return False
+        return False
+
+    def recover_inflight_state(self, now_iso: str = "2026-11-21T05:06:00Z") -> None:
+        """启动或重入时恢复中途崩溃遗留的 inflight 明细与 processing 待广播事件（零双写、零丢单）。"""
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
+                inflight_rows = [dict(r) for r in conn.execute("SELECT * FROM task_items WHERE status='inflight'").fetchall()]
+                proc_events = [dict(r) for r in conn.execute("SELECT * FROM pending_events WHERE status='processing' ORDER BY id ASC").fetchall()]
+                if not inflight_rows and not proc_events:
+                    return
+                targets = self._active_targets(conn)
+                mappings = {r["barcode"]: dict(r) for r in conn.execute("SELECT * FROM sku_mapping").fetchall()}
+            finally:
+                conn.close()
+
+        applied_keys: set[tuple[str, str, str]] = set()
+        affected_tasks: set[str] = set()
+
+        # 1) 逐条核对 inflight task_items 是否已在上游落账
+        reconciled_ids: list[dict[str, Any]] = []
+        unapplied_ids: list[dict[str, Any]] = []
+        for it in inflight_rows:
+            pf = it["platform"]
+            tc = it["warehouse_code"] or it["store_code"]
+            ok = self._verify_item_applied_upstream(
+                pf, tc, it.get("sku_id"), it["barcode"], it.get("delta"), it.get("target_qty"), it["task_id"], since_iso=it["created_at"][:10] + "T00:00:00Z"
+            )
+            if ok:
+                reconciled_ids.append(it)
+                applied_keys.add((pf, tc, it["barcode"]))
+            else:
+                unapplied_ids.append(it)
+            affected_tasks.add(it["task_id"])
+
+        # 2) 若存在 processing 事件（即便 Stage 1 崩溃前未写 inflight 表），也扫描上游未登记 write_ledger 的 omnisync_bot 流水防重！
+        if proc_events:
+            min_ts = min(str(e["created_at"]) for e in proc_events)
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    existing_ledgers = {
+                        (r["platform"], r["target_code"], r["barcode"], int(r["delta"]))
+                        for r in conn.execute("SELECT platform, target_code, barcode, delta FROM write_ledger WHERE dry_run=0 AND created_at >= ?", (min_ts,)).fetchall()
+                    }
+                finally:
+                    conn.close()
+
+            orphan_ledger_backfills: list[tuple[str, str, str, int, str]] = []
+            try:
+                cx_stores = [t["target_code"] for t in targets["cloudx"]]
+                if cx_stores:
+                    for f in (self.gw.cloudx_poll_flows(cx_stores, min_ts, "9999-12-31T23:59:59Z", page=1, page_size=200).get("flows") or []):
+                        if f.get("operator") == TOOL_OPERATOR:
+                            d = int(f["moving_cnt"]) if f.get("operate_type") in CLOUDX_ADD_OPS else -int(f["moving_cnt"])
+                            k4 = ("cloudx", str(f["store_code"]), str(f["barcode"]), d)
+                            applied_keys.add(("cloudx", str(f["store_code"]), str(f["barcode"])))
+                            if k4 not in existing_ledgers:
+                                orphan_ledger_backfills.append(("cloudx", str(f["store_code"]), str(f["barcode"]), d, str(f["created_at"])))
+                for t in targets["riverb"]:
+                    wh = t["target_code"]
+                    for f in (self.gw.riverb_poll_flows(wh, min_ts, "9999-12-31T23:59:59Z", page=1, page_size=200).get("flows") or []):
+                        if f.get("operator") == TOOL_OPERATOR:
+                            d = int(f.get("change_qty", 0))
+                            k4 = ("riverb", wh, str(f["barcode"]), d)
+                            applied_keys.add(("riverb", wh, str(f["barcode"])))
+                            if k4 not in existing_ledgers:
+                                orphan_ledger_backfills.append(("riverb", wh, str(f["barcode"]), d, str(f["created_at"])))
+                sc_stores = [t["target_code"] for t in targets["swiftc"]]
+                if sc_stores:
+                    for f in (self.gw.swiftc_poll_flows(sc_stores, min_ts[:10], "2099-12-31", page=1, page_size=200).get("flows") or []):
+                        if str(f.get("created_at") or "") >= min_ts and (f.get("operator") == TOOL_OPERATOR or f.get("operator_uid") == TOOL_UID):
+                            d = int(f.get("change_num", 0))
+                            k4 = ("swiftc", str(f["store_code"]), str(f["barcode"]), d)
+                            applied_keys.add(("swiftc", str(f["store_code"]), str(f["barcode"])))
+                            if k4 not in existing_ledgers:
+                                orphan_ledger_backfills.append(("swiftc", str(f["store_code"]), str(f["barcode"]), d, str(f["created_at"])))
+            except Exception:
+                pass
+        else:
+            orphan_ledger_backfills = []
+
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
+                for it in reconciled_ids:
+                    tc = it["warehouse_code"] or it["store_code"]
+                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (it["item_id"],))
+                    self._ensure_ledger_once(conn, it["platform"], tc, it["barcode"], int(it["delta"] or 0), it.get("target_qty"), 0, it["task_id"], now_iso)
+                for pf, tc, bc, d, cts in orphan_ledger_backfills:
+                    self._ensure_ledger_once(conn, pf, tc, bc, d, None, 0, f"CRASH-REC-{pf}", cts)
+
+                if proc_events:
+                    # 将未完成事件拆解至尚未落账的 (platform, target_code, barcode) 放入 deferred_target_deltas
+                    for it in unapplied_ids:
+                        conn.execute("DELETE FROM task_items WHERE item_id=?", (it["item_id"],))
+                    agg: dict[tuple[str, str, str, str], int] = {}
+                    for ev in proc_events:
+                        bc = str(ev["barcode"])
+                        mp = mappings.get(bc)
+                        if not mp or mp.get("is_combo_parent"):
+                            continue
+                        sp, st, d = str(ev["source_platform"]), str(ev["source_target"]), int(ev["delta"])
+                        for pf in ("cloudx", "riverb", "swiftc"):
+                            if not mp.get(f"{pf}_sku"):
+                                continue
+                            for tgt in targets[pf]:
+                                tc = tgt["target_code"]
+                                if pf == sp and tc == st:
+                                    continue
+                                if (pf, tc, bc) in applied_keys:
+                                    continue
+                                key = (pf, tgt["store_code"], tc, bc)
+                                agg[key] = agg.get(key, 0) + d
+                    for (pf, scode, tc, bc), net_d in agg.items():
+                        if net_d != 0:
+                            conn.execute(
+                                "INSERT INTO deferred_target_deltas (platform, store_code, target_code, barcode, delta, status, created_at) "
+                                "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+                                (pf, scode, tc, bc, net_d, now_iso),
+                            )
+                    conn.executemany("UPDATE pending_events SET status='done' WHERE id=?", [(e["id"],) for e in proc_events])
+                else:
+                    for it in unapplied_ids:
+                        conn.execute("UPDATE task_items SET status='failed', reason='interrupted_inflight' WHERE item_id=?", (it["item_id"],))
+
+                for tid in affected_tasks:
+                    rem = conn.execute("SELECT COUNT(*) FROM task_items WHERE task_id=?", (tid,)).fetchone()[0]
+                    if rem == 0:
+                        conn.execute("DELETE FROM tasks WHERE task_id=?", (tid,))
+                    else:
+                        self._recompute_task_header(conn, tid)
+                conn.commit()
+            finally:
+                conn.close()
 
     def run_job(self, job_id: str, *, trigger: str = "manual", now_iso: str, budget_sec: float | None = None, force: bool = False) -> dict[str, Any]:
         if job_id not in self.job_locks:
@@ -364,22 +549,18 @@ class SyncEngine:
         echo_skipped = 0
         flow_capped_any = False
 
-        # 1) CloudX 轮询
         cx_stores = [t["target_code"] for t in targets["cloudx"]]
-        cx_cur = cursors.get("cloudx", "1970-01-01T00:00:00Z")
-        cx_events: list[tuple[str, str, str, int, str]] = []
+        cx_events: list[dict[str, Any]] = []
         if cx_stores:
             page = 1
             while True:
                 resp = self.gw.cloudx_poll_flows(cx_stores, "1970-01-01T00:00:00Z", hard_end_iso, page=page, page_size=50)
                 flows = resp.get("flows") or []
-                for f in flows:
-                    cx_events.append(("cloudx", str(f["store_code"]), str(f["barcode"]), 0, json.dumps(f)))
+                cx_events.extend(flows)
                 if not resp.get("has_more"):
                     break
                 page += 1
 
-        # 2) RiverB 逐活跃写目标仓轮询（共享仓去重、不碰 excluded）
         rb_targets = [t["target_code"] for t in targets["riverb"]]
         rb_raw_flows: list[dict[str, Any]] = []
         for wh in rb_targets:
@@ -391,7 +572,6 @@ class SyncEngine:
                     break
                 page += 1
 
-        # 3) SwiftC 倒序分页轮询（INC-01 完整防死锁 + 跨天 end_date 收窄 + 回声前置不占预算）
         sc_stores = [t["target_code"] for t in targets["swiftc"]]
         sc_cur = cursors.get("swiftc")
         sc_raw_flows: list[dict[str, Any]] = []
@@ -422,13 +602,13 @@ class SyncEngine:
                     break
                 hit_floor = False
                 for r in rows:
-                    ca = str(r.get("created_at") or "")
+                    ca_raw = str(r.get("created_at") or "")
+                    ca = fmt_iso(parse_iso(ca_raw)) if ca_raw else ""
                     if ca > chunk_end_iso:
                         continue
                     if ca < scan_floor_iso:
                         hit_floor = True
                         break
-                    # 我方明确工具账号 + 捷通回声类型：前置剔除，不占 POLL_MAX_FLOWS 预算！
                     is_tool = (r.get("operator") == TOOL_OPERATOR) or (r.get("operator_uid") == TOOL_UID)
                     if is_tool and int(r.get("flow_type", -1)) in SWIFTC_ECHO_TYPES:
                         echo_skipped += 1
@@ -448,8 +628,8 @@ class SyncEngine:
                 if sc_cur and oldest_non_echo and oldest_non_echo > sc_cur:
                     sc_new_cursor = oldest_non_echo
                 elif sc_cur:
-                    # 防原地死锁：即使同秒超封顶也严格单调推进
-                    sc_new_cursor = min(chunk_end_iso, fmt_iso(parse_iso(sc_cur) + datetime.timedelta(seconds=max(1, int((parse_iso(chunk_end_iso) - parse_iso(sc_cur)).total_seconds())))))
+                    step_sec = max(1, int((parse_iso(chunk_end_iso) - parse_iso(sc_cur)).total_seconds()))
+                    sc_new_cursor = min(chunk_end_iso, fmt_iso(parse_iso(sc_cur) + datetime.timedelta(seconds=step_sec)))
                 else:
                     sc_new_cursor = chunk_end_iso
             else:
@@ -457,7 +637,6 @@ class SyncEngine:
             if sc_new_cursor > hard_end_iso:
                 sc_new_cursor = hard_end_iso
 
-        # 落库去重 + 回声/模式过滤 + 组合品展开入 pending_events
         with self.db.lock:
             conn = self.db.connect()
             try:
@@ -482,9 +661,7 @@ class SyncEngine:
                     )
                     captured += 1
 
-                # 处理云象
-                for _, _, _, _, raw_j in cx_events:
-                    f = json.loads(raw_j)
+                for f in cx_events:
                     fid = str(f["flow_id"])
                     if conn.execute("INSERT OR IGNORE INTO flow_seen VALUES ('cloudx', ?, ?)", (fid, now_iso)).rowcount == 0:
                         continue
@@ -495,22 +672,21 @@ class SyncEngine:
                     elif op in CLOUDX_SUB_OPS:
                         delta = -abs(cnt)
                     else:
-                        continue  # 未知/噪音 fail-safe 忽略
+                        continue
                     if delta == 0:
                         continue
                     remark = str(f.get("remark") or "")
                     if f.get("operator") == TOOL_OPERATOR or remark.startswith(REASON_PREFIX):
                         echo_skipped += 1
+                        self._match_and_consume_ledger(conn, "cloudx", str(f["store_code"]), str(f["barcode"]), delta)
                         continue
                     if self._match_and_consume_ledger(conn, "cloudx", str(f["store_code"]), str(f["barcode"]), delta):
                         echo_skipped += 1
                         continue
-                    if mode == "strict":
-                        if op not in CLOUDX_AUTO_OPS and "需要同步" not in remark:
-                            continue
+                    if mode == "strict" and op not in CLOUDX_AUTO_OPS and "需要同步" not in remark:
+                        continue
                     enqueue_event("cloudx", str(f["store_code"]), str(f["barcode"]), delta)
 
-                # 处理百川
                 for f in rb_raw_flows:
                     fid = str(f["flow_id"])
                     if conn.execute("INSERT OR IGNORE INTO flow_seen VALUES ('riverb', ?, ?)", (fid, now_iso)).rowcount == 0:
@@ -524,16 +700,15 @@ class SyncEngine:
                     reason = str(f.get("reason") or "")
                     if f.get("operator") == TOOL_OPERATOR and (reason.startswith(REASON_PREFIX) or bt == "MANUAL_ADJUST"):
                         echo_skipped += 1
+                        self._match_and_consume_ledger(conn, "riverb", str(f["warehouse_code"]), str(f["barcode"]), delta)
                         continue
                     if self._match_and_consume_ledger(conn, "riverb", str(f["warehouse_code"]), str(f["barcode"]), delta):
                         echo_skipped += 1
                         continue
-                    if mode == "strict":
-                        if bt not in RIVERB_AUTO_TYPES and f.get("operator") != SYNC_OPERATOR:
-                            continue
+                    if mode == "strict" and bt not in RIVERB_AUTO_TYPES and f.get("operator") != SYNC_OPERATOR:
+                        continue
                     enqueue_event("riverb", str(f["warehouse_code"]), str(f["barcode"]), delta)
 
-                # 处理捷通
                 for f in sc_raw_flows:
                     fid = str(f["flow_id"])
                     if conn.execute("INSERT OR IGNORE INTO flow_seen VALUES ('swiftc', ?, ?)", (fid, now_iso)).rowcount == 0:
@@ -553,7 +728,6 @@ class SyncEngine:
                             continue
                     enqueue_event("swiftc", str(f["store_code"]), str(f["barcode"]), delta)
 
-                # 更新游标
                 for pf, ncur in (("cloudx", hard_end_iso), ("riverb", hard_end_iso), ("swiftc", sc_new_cursor)):
                     conn.execute(
                         "INSERT INTO poll_cursors VALUES (?, ?, ?) ON CONFLICT(platform) DO UPDATE SET cursor_iso=excluded.cursor_iso, updated_at=excluded.updated_at",
@@ -572,10 +746,9 @@ class SyncEngine:
             finally:
                 conn.close()
 
-    # ------------------ Job 4: broadcaster ------------------
+    # ------------------ Job 4: broadcaster (真正按仓/店合批 + 504/中断幂等对账) ------------------
 
     def _swiftc_chunked_read(self, store_code: str, sku_ids: list[str], *, retry_transient: bool = False, budget_deadline: float | None = None) -> tuple[dict[str, int], set[str], int, int, bool]:
-        """双维切分批量读捷通当前库存，返回 (sku->qty, failed_skus, retried, retry_ok, budget_out)。全片失败抛异常！"""
         chunks = split_swiftc_chunks(sorted(set(sku_ids)), max_skus=40, max_chars=1000)
         found: dict[str, int] = {}
         failed_skus: set[str] = set()
@@ -612,213 +785,380 @@ class SyncEngine:
         return found, failed_skus, retried, retry_ok, False
 
     def _job_broadcaster(self, *, trigger: str, now_iso: str, budget_sec: float | None, force: bool) -> dict[str, Any]:
-        # 在锁内原子认领 queued 事件，杜绝并发双写
+        # 先自愈任何前次中断遗留状态
+        self.recover_inflight_state(now_iso=now_iso)
+
         with self.db.lock:
             conn = self.db.connect()
             try:
-                ev_rows = conn.execute("SELECT * FROM pending_events WHERE status='queued' ORDER BY id ASC").fetchall()
-                if not ev_rows:
+                ev_rows = [dict(r) for r in conn.execute("SELECT * FROM pending_events WHERE status='queued' ORDER BY id ASC").fetchall()]
+                def_rows = [dict(r) for r in conn.execute("SELECT * FROM deferred_target_deltas WHERE status='queued' ORDER BY id ASC").fetchall()]
+                if not ev_rows and not def_rows:
                     stats = {"events": 0, "written": 0, "dry": 0, "failed": 0, "skipped": 0, "batchSkipped": 0}
                     self._record_job(conn, "broadcaster", "ok", "无待广播事件", stats, now_iso)
                     conn.commit()
                     return {"job_id": "broadcaster", "status": "ok", "message": "无待广播事件", "stats": stats}
                 ev_ids = [r["id"] for r in ev_rows]
-                conn.executemany("UPDATE pending_events SET status='processing' WHERE id=?", [(i,) for i in ev_ids])
+                def_ids = [r["id"] for r in def_rows]
+                if ev_ids:
+                    conn.executemany("UPDATE pending_events SET status='processing' WHERE id=?", [(i,) for i in ev_ids])
+                if def_ids:
+                    conn.executemany("UPDATE deferred_target_deltas SET status='processing' WHERE id=?", [(i,) for i in def_ids])
                 targets = self._active_targets(conn)
                 mappings = {r["barcode"]: dict(r) for r in conn.execute("SELECT * FROM sku_mapping").fetchall()}
+                allow_set = self._get_allowlist_set(conn)
+                rcfg = self._get_runtime_cfg(conn)
                 conn.commit()
             finally:
                 conn.close()
 
-        # 按 (barcode, source_platform, source_target) 聚合净增量（排除来源本身）
-        # 更精确：对每个 (platform, target_code, barcode) 累加来自 != (platform, target_code) 的所有事件 delta
-        target_deltas: dict[tuple[str, str, str], int] = {}
-        ev_by_key: dict[tuple[str, str, str], list[int]] = {}
-        bcs_seen: set[str] = set()
+        def is_real_bc(bc: str) -> bool:
+            if self.role == "dev" or rcfg["dry_run"]:
+                return False
+            return bc in allow_set
+
+        # 汇总每个 (platform, store_code, target_code, barcode) 的净增量
+        per_target: dict[tuple[str, str, str, str], int] = {}
         for ev in ev_rows:
             bc = str(ev["barcode"])
             mp = mappings.get(bc)
             if not mp or mp.get("is_combo_parent"):
                 continue
-            bcs_seen.add(bc)
             sp, st, d = str(ev["source_platform"]), str(ev["source_target"]), int(ev["delta"])
             for pf in ("cloudx", "riverb", "swiftc"):
-                sku_col = f"{pf}_sku"
-                if not mp.get(sku_col):
+                if not mp.get(f"{pf}_sku"):
                     continue
                 for tgt in targets[pf]:
                     tc = tgt["target_code"]
                     if pf == sp and tc == st:
                         continue
-                    k = (pf, tc, bc)
-                    target_deltas[k] = target_deltas.get(k, 0) + d
-                    ev_by_key.setdefault(k, []).append(ev["id"])
+                    k = (pf, tgt["store_code"], tc, bc)
+                    per_target[k] = per_target.get(k, 0) + d
+        for dr in def_rows:
+            bc = str(dr["barcode"])
+            mp = mappings.get(bc)
+            if not mp or mp.get("is_combo_parent"):
+                continue
+            k = (str(dr["platform"]), str(dr["store_code"]), str(dr["target_code"]), bc)
+            per_target[k] = per_target.get(k, 0) + int(dr["delta"])
 
         written = dry_cnt = failed_cnt = skipped_cnt = batch_skipped = 0
-        requeue_ev_ids: set[int] = set()
+        new_deferred: list[tuple[str, str, str, str, int]] = []
+
+        # ---------------- 1) CloudX 合批广播 ----------------
+        cx_items = [(sc, tc, bc, d) for (pf, sc, tc, bc), d in sorted(per_target.items()) if pf == "cloudx" and d != 0]
+        if cx_items:
+            cx_bcs = sorted({bc for _, _, bc, _ in cx_items})
+            cx_tid = f"BC-CX-{uuid.uuid4().hex[:8]}"
+            hdr_bc = cx_bcs[0] if len(cx_bcs) == 1 else None
+            real_cx_rows: list[dict[str, Any]] = []
+            dry_cx_rows: list[dict[str, Any]] = []
+            for sc, tc, bc, d in cx_items:
+                entry = {"item_id": f"TI-{uuid.uuid4().hex[:10]}", "store_code": sc, "barcode": bc, "sku_id": mappings[bc]["cloudx_sku"], "delta": d}
+                if is_real_bc(bc):
+                    real_cx_rows.append(entry)
+                else:
+                    dry_cx_rows.append(entry)
+
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'cloudx', ?, 'queued', 0, 0, 0, 0, 0, '', ?)", (cx_tid, trigger, hdr_bc, now_iso))
+                    for r in dry_cx_rows:
+                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, NULL, 'success', 'dry_run', 1, ?)", (r["item_id"], cx_tid, r["store_code"], r["barcode"], r["sku_id"], r["delta"], now_iso))
+                        self._ensure_ledger_once(conn, "cloudx", r["store_code"], r["barcode"], r["delta"], None, 1, cx_tid, now_iso)
+                        dry_cnt += 1
+                    for r in real_cx_rows:
+                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, NULL, 'inflight', '', 0, ?)", (r["item_id"], cx_tid, r["store_code"], r["barcode"], r["sku_id"], r["delta"], now_iso))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            if real_cx_rows:
+                try:
+                    resp = self.gw.cloudx_delta_write(
+                        [{"store_code": r["store_code"], "sku_id": r["sku_id"], "barcode": r["barcode"], "delta": r["delta"]} for r in real_cx_rows],
+                        f"{REASON_PREFIX}{cx_tid}",
+                    )
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            for rr, orig in zip(resp.get("row_results") or [], real_cx_rows):
+                                if rr.get("ok"):
+                                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "cloudx", orig["store_code"], orig["barcode"], orig["delta"], None, 0, cx_tid, now_iso)
+                                    written += 1
+                                else:
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
+                                    failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception as e:
+                    # 发生 504/网络异常：逐店核对网关流水确认是否已实际落账！
+                    applied_bcs_by_store: dict[str, set[str]] = {}
+                    for st_c in sorted({r["store_code"] for r in real_cx_rows}):
+                        try:
+                            fl = self.gw.cloudx_poll_flows([st_c], now_iso[:10] + "T00:00:00Z", "9999-12-31T23:59:59Z", page=1, page_size=200).get("flows") or []
+                            applied_bcs_by_store[st_c] = {str(f["barcode"]) for f in fl if str(f.get("remark") or "").startswith(f"{REASON_PREFIX}{cx_tid}")}
+                        except Exception:
+                            applied_bcs_by_store[st_c] = set()
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            for orig in real_cx_rows:
+                                if orig["barcode"] in applied_bcs_by_store.get(orig["store_code"], set()):
+                                    conn.execute("UPDATE task_items SET status='success', reason='reconciled_after_504' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "cloudx", orig["store_code"], orig["barcode"], orig["delta"], None, 0, cx_tid, now_iso)
+                                    written += 1
+                                else:
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
+                                    failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    self._recompute_task_header(conn, cx_tid)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        # ---------------- 2) RiverB 按仓合批读 + 合批写 ----------------
+        rb_items = [(sc, tc, bc, d) for (pf, sc, tc, bc), d in sorted(per_target.items()) if pf == "riverb" and d != 0]
+        if rb_items:
+            rb_bcs = sorted({bc for _, _, bc, _ in rb_items})
+            rb_tid = f"BC-RB-{uuid.uuid4().hex[:8]}"
+            hdr_bc = rb_bcs[0] if len(rb_bcs) == 1 else None
+            by_wh: dict[str, list[tuple[str, str, int]]] = {}
+            for sc, wh, bc, d in rb_items:
+                by_wh.setdefault(wh, []).append((sc, bc, d))
+
+            pre_items_sql: list[tuple[Any, ...]] = []
+            real_rb_writes: list[dict[str, Any]] = []
+
+            for wh, wh_rows in sorted(by_wh.items()):
+                wh_skus = sorted({mappings[bc]["riverb_sku"] for _, bc, _ in wh_rows})
+                try:
+                    rresp = self.gw.riverb_read_stock(wh, wh_skus)
+                    stock_by_sku = {str(it["sku_id"]): it for it in (rresp.get("items") or [])}
+                except Exception as e:
+                    for sc, bc, d in wh_rows:
+                        df = 0 if is_real_bc(bc) else 1
+                        pre_items_sql.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", sc, wh, bc, mappings[bc]["riverb_sku"], d, None, None, "failed", str(e), df, now_iso))
+                        failed_cnt += 1
+                    continue
+
+                for sc, bc, d in wh_rows:
+                    rsku = mappings[bc]["riverb_sku"]
+                    df = 0 if is_real_bc(bc) else 1
+                    if rsku not in stock_by_sku:
+                        pre_items_sql.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", sc, wh, bc, rsku, d, None, None, "skipped", "warehouse_sku_missing", df, now_iso))
+                        skipped_cnt += 1
+                        continue
+                    entry = stock_by_sku[rsku]
+                    if is_batch_flag(entry.get("is_batch_managed")):
+                        pre_items_sql.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", sc, wh, bc, rsku, d, float(entry["qty"]), None, "skipped", "batch_managed_skip", df, now_iso))
+                        skipped_cnt += 1
+                        batch_skipped += 1
+                        continue
+                    cur_q = Decimal(str(entry["qty"]))
+                    tq = clamp_and_round_riverb(cur_q + Decimal(str(d)))
+                    eff_delta = int(round(tq - float(cur_q)))
+                    iid = f"TI-{uuid.uuid4().hex[:10]}"
+                    if df == 1:
+                        pre_items_sql.append((iid, rb_tid, "riverb", sc, wh, bc, rsku, eff_delta, float(cur_q), tq, "success", "dry_run", 1, now_iso))
+                        dry_cnt += 1
+                    else:
+                        pre_items_sql.append((iid, rb_tid, "riverb", sc, wh, bc, rsku, eff_delta, float(cur_q), tq, "inflight", "", 0, now_iso))
+                        real_rb_writes.append({"item_id": iid, "store_code": sc, "warehouse_code": wh, "sku_id": rsku, "barcode": bc, "delta": eff_delta, "target_qty": tq})
+
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'riverb', ?, 'queued', 0, 0, 0, 0, 0, '', ?)", (rb_tid, trigger, hdr_bc, now_iso))
+                    conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", pre_items_sql)
+                    for row_t in pre_items_sql:
+                        if row_t[10] == "success" and row_t[12] == 1:
+                            self._ensure_ledger_once(conn, "riverb", row_t[4], row_t[5], row_t[7], row_t[9], 1, rb_tid, now_iso)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+            for i in range(0, len(real_rb_writes), 500):
+                batch = real_rb_writes[i : i + 500]
+                try:
+                    resp = self.gw.riverb_abs_write(
+                        [{"warehouse_code": r["warehouse_code"], "sku_id": r["sku_id"], "barcode": r["barcode"], "target_qty": r["target_qty"]} for r in batch],
+                        f"{REASON_PREFIX}{rb_tid}",
+                        operator=TOOL_OPERATOR,
+                    )
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            for rr, orig in zip(resp.get("row_results") or [], batch):
+                                if rr.get("ok"):
+                                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "riverb", orig["warehouse_code"], orig["barcode"], orig["delta"], orig["target_qty"], 0, rb_tid, now_iso)
+                                    written += 1
+                                else:
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
+                                    failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception as e:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            for orig in batch:
+                                if self._verify_item_applied_upstream("riverb", orig["warehouse_code"], orig["sku_id"], orig["barcode"], orig["delta"], orig["target_qty"], rb_tid, since_iso=now_iso[:10] + "T00:00:00Z"):
+                                    conn.execute("UPDATE task_items SET status='success', reason='reconciled_after_504' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "riverb", orig["warehouse_code"], orig["barcode"], orig["delta"], orig["target_qty"], 0, rb_tid, now_iso)
+                                    written += 1
+                                else:
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
+                                    failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    self._recompute_task_header(conn, rb_tid)
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        # ---------------- 3) SwiftC 按店双维分片读 + 按店合批写 ----------------
+        sc_items = [(sc, tc, bc, d) for (pf, sc, tc, bc), d in sorted(per_target.items()) if pf == "swiftc" and d != 0]
+        if sc_items:
+            sc_bcs = sorted({bc for _, _, bc, _ in sc_items})
+            sc_tid = f"BC-SC-{uuid.uuid4().hex[:8]}"
+            hdr_bc = sc_bcs[0] if len(sc_bcs) == 1 else None
+            by_st: dict[str, list[tuple[str, int]]] = {}
+            for sc, _, bc, d in sc_items:
+                by_st.setdefault(sc, []).append((bc, d))
+
+            sc_pre_sql: list[tuple[Any, ...]] = []
+            real_sc_by_store: dict[str, list[dict[str, Any]]] = {}
+
+            for st_c, st_rows in sorted(by_st.items()):
+                st_skus = sorted({mappings[bc]["swiftc_sku"] for bc, _ in st_rows})
+                try:
+                    found, f_skus, _, _, _ = self._swiftc_chunked_read(st_c, st_skus)
+                except Exception as e:
+                    for bc, d in st_rows:
+                        df = 0 if is_real_bc(bc) else 1
+                        sc_pre_sql.append((f"TI-{uuid.uuid4().hex[:10]}", sc_tid, "swiftc", st_c, None, bc, mappings[bc]["swiftc_sku"], d, None, None, "failed", str(e), df, now_iso))
+                        failed_cnt += 1
+                    continue
+
+                for bc, d in st_rows:
+                    ssku = mappings[bc]["swiftc_sku"]
+                    spu = mappings[bc].get("swiftc_spu") or ssku
+                    df = 0 if is_real_bc(bc) else 1
+                    if ssku in f_skus:
+                        # 单片毒化隔离：仅将该店该商品放入 deferred_target_deltas 留待下轮重试，绝不误标缺档，也不连累同店健康片！
+                        new_deferred.append(("swiftc", st_c, st_c, bc, d))
+                        continue
+                    if ssku not in found:
+                        sc_pre_sql.append((f"TI-{uuid.uuid4().hex[:10]}", sc_tid, "swiftc", st_c, None, bc, ssku, d, None, None, "skipped", "warehouse_sku_missing", df, now_iso))
+                        skipped_cnt += 1
+                        continue
+                    cur_q = found[ssku]
+                    tq = max(0, cur_q + d)
+                    eff_delta = tq - cur_q
+                    iid = f"TI-{uuid.uuid4().hex[:10]}"
+                    if df == 1:
+                        sc_pre_sql.append((iid, sc_tid, "swiftc", st_c, None, bc, ssku, eff_delta, float(cur_q), tq, "success", "dry_run", 1, now_iso))
+                        dry_cnt += 1
+                    else:
+                        sc_pre_sql.append((iid, sc_tid, "swiftc", st_c, None, bc, ssku, eff_delta, float(cur_q), tq, "inflight", "", 0, now_iso))
+                        real_sc_by_store.setdefault(st_c, []).append(
+                            {"item_id": iid, "store_code": st_c, "sku_id": ssku, "spu_id": spu, "barcode": bc, "delta": eff_delta, "target_qty": tq}
+                        )
+
+            if sc_pre_sql or real_sc_by_store:
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
+                        conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'swiftc', ?, 'queued', 0, 0, 0, 0, 0, '', ?)", (sc_tid, trigger, hdr_bc, now_iso))
+                        conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", sc_pre_sql)
+                        for row_t in sc_pre_sql:
+                            if row_t[10] == "success" and row_t[12] == 1:
+                                self._ensure_ledger_once(conn, "swiftc", row_t[3], row_t[5], row_t[7], row_t[9], 1, sc_tid, now_iso)
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+                for st_c, st_batch in sorted(real_sc_by_store.items()):
+                    try:
+                        resp = self.gw.swiftc_abs_write(
+                            [{"store_code": r["store_code"], "sku_id": r["sku_id"], "spu_id": r["spu_id"], "barcode": r["barcode"], "target_qty": r["target_qty"]} for r in st_batch],
+                            operator=TOOL_OPERATOR,
+                            operator_uid=TOOL_UID,
+                        )
+                        with self.db.lock:
+                            conn = self.db.connect()
+                            try:
+                                for rr, orig in zip(resp.get("row_results") or [], st_batch):
+                                    if rr.get("ok"):
+                                        conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                        self._ensure_ledger_once(conn, "swiftc", st_c, orig["barcode"], orig["delta"], orig["target_qty"], 0, sc_tid, now_iso)
+                                        written += 1
+                                    else:
+                                        conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
+                                        failed_cnt += 1
+                                conn.commit()
+                            finally:
+                                conn.close()
+                    except Exception as e:
+                        # 504 未知回执批量读核对：按店一次分片读确认哪些已落账！
+                        applied_skus: dict[str, int] = {}
+                        try:
+                            applied_skus, _, _, _, _ = self._swiftc_chunked_read(st_c, [r["sku_id"] for r in st_batch])
+                        except Exception:
+                            applied_skus = {}
+                        with self.db.lock:
+                            conn = self.db.connect()
+                            try:
+                                for orig in st_batch:
+                                    if applied_skus.get(orig["sku_id"]) == orig["target_qty"]:
+                                        conn.execute("UPDATE task_items SET status='success', reason='reconciled_after_504' WHERE item_id=?", (orig["item_id"],))
+                                        self._ensure_ledger_once(conn, "swiftc", st_c, orig["barcode"], orig["delta"], orig["target_qty"], 0, sc_tid, now_iso)
+                                        written += 1
+                                    else:
+                                        conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
+                                        failed_cnt += 1
+                                conn.commit()
+                            finally:
+                                conn.close()
+
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
+                        self._recompute_task_header(conn, sc_tid)
+                        conn.commit()
+                    finally:
+                        conn.close()
 
         with self.db.lock:
             conn = self.db.connect()
             try:
-                for bc in sorted(bcs_seen):
-                    mp = mappings[bc]
-                    real_w = self._is_real_write(conn, bc)
-                    dry_flag = 0 if real_w else 1
-
-                    # --- CloudX ---
-                    if mp.get("cloudx_sku"):
-                        cx_rows = []
-                        for tgt in targets["cloudx"]:
-                            tc = tgt["target_code"]
-                            d = target_deltas.get(("cloudx", tc, bc), 0)
-                            if d != 0:
-                                cx_rows.append({"store_code": tc, "sku_id": mp["cloudx_sku"], "barcode": bc, "delta": d})
-                        if cx_rows:
-                            tid = f"BC-CX-{uuid.uuid4().hex[:8]}"
-                            conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'cloudx', ?, 'queued', 0, 0, 0, 0, ?, '', ?)", (tid, trigger, bc, dry_flag, now_iso))
-                            if not real_w:
-                                for r in cx_rows:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, r["store_code"], bc, r["sku_id"], r["delta"], now_iso))
-                                    conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('cloudx', ?, ?, ?, NULL, 1, 0, ?, ?)", (r["store_code"], bc, r["delta"], tid, now_iso))
-                                    dry_cnt += 1
-                            else:
-                                try:
-                                    resp = self.gw.cloudx_delta_write(cx_rows, f"{REASON_PREFIX}{tid}")
-                                    for rr, orig in zip(resp.get("row_results") or [], cx_rows):
-                                        if rr.get("ok"):
-                                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, orig["sku_id"], orig["delta"], now_iso))
-                                            conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('cloudx', ?, ?, ?, NULL, 0, 0, ?, ?)", (orig["store_code"], bc, orig["delta"], tid, now_iso))
-                                            written += 1
-                                        else:
-                                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, orig["sku_id"], orig["delta"], str(rr.get("error", "")), now_iso))
-                                            failed_cnt += 1
-                                except Exception as e:
-                                    for orig in cx_rows:
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, orig["sku_id"], orig["delta"], str(e), now_iso))
-                                        failed_cnt += 1
-                            self._recompute_task_header(conn, tid)
-
-                    # --- RiverB ---
-                    if mp.get("riverb_sku"):
-                        rb_sku = mp["riverb_sku"]
-                        rb_pending = []
-                        for tgt in targets["riverb"]:
-                            tc = tgt["target_code"]
-                            d = target_deltas.get(("riverb", tc, bc), 0)
-                            if d != 0:
-                                rb_pending.append((tgt["store_code"], tc, d))
-                        if rb_pending:
-                            tid = f"BC-RB-{uuid.uuid4().hex[:8]}"
-                            conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'riverb', ?, 'queued', 0, 0, 0, 0, ?, '', ?)", (tid, trigger, bc, dry_flag, now_iso))
-                            to_write = []
-                            for scode, wh, d in rb_pending:
-                                try:
-                                    rresp = self.gw.riverb_read_stock(wh, [rb_sku])
-                                    hit = [it for it in (rresp.get("items") or []) if str(it["sku_id"]) == rb_sku]
-                                    if not hit:
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, NULL, 'skipped', 'warehouse_sku_missing', ?, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, scode, wh, bc, rb_sku, d, dry_flag, now_iso))
-                                        skipped_cnt += 1
-                                        continue
-                                    entry = hit[0]
-                                    # 顺序铁律 1：批次品过滤在前
-                                    if is_batch_flag(entry.get("is_batch_managed")):
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, NULL, 'skipped', 'batch_managed_skip', ?, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, scode, wh, bc, rb_sku, d, dry_flag, now_iso))
-                                        skipped_cnt += 1
-                                        batch_skipped += 1
-                                        continue
-                                    # 顺序铁律 2+3：先钳制再取整
-                                    target_qty = clamp_and_round_riverb(float(entry["qty"]) + d)
-                                    to_write.append({"store_code": scode, "warehouse_code": wh, "sku_id": rb_sku, "barcode": bc, "delta": d, "target_qty": target_qty})
-                                except Exception as e:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, NULL, 'failed', ?, ?, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, scode, wh, bc, rb_sku, d, str(e), dry_flag, now_iso))
-                                    failed_cnt += 1
-                            if to_write:
-                                if not real_w:
-                                    for r in to_write:
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, r["store_code"], r["warehouse_code"], bc, rb_sku, r["delta"], r["target_qty"], now_iso))
-                                        conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('riverb', ?, ?, ?, ?, 1, 0, ?, ?)", (r["warehouse_code"], bc, r["delta"], r["target_qty"], tid, now_iso))
-                                        dry_cnt += 1
-                                else:
-                                    for i in range(0, len(to_write), 500):
-                                        batch = to_write[i : i + 500]
-                                        try:
-                                            resp = self.gw.riverb_abs_write(
-                                                [{"warehouse_code": r["warehouse_code"], "sku_id": r["sku_id"], "barcode": bc, "target_qty": r["target_qty"]} for r in batch],
-                                                f"{REASON_PREFIX}{tid}",
-                                                operator=TOOL_OPERATOR,
-                                            )
-                                            for rr, orig in zip(resp.get("row_results") or [], batch):
-                                                if rr.get("ok"):
-                                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], orig["warehouse_code"], bc, rb_sku, orig["delta"], orig["target_qty"], now_iso))
-                                                    conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('riverb', ?, ?, ?, ?, 0, 0, ?, ?)", (orig["warehouse_code"], bc, orig["delta"], orig["target_qty"], tid, now_iso))
-                                                    written += 1
-                                                else:
-                                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], orig["warehouse_code"], bc, rb_sku, orig["delta"], orig["target_qty"], str(rr.get("error", "")), now_iso))
-                                                    failed_cnt += 1
-                                        except Exception as e:
-                                            for orig in batch:
-                                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], orig["warehouse_code"], bc, rb_sku, orig["delta"], orig["target_qty"], str(e), now_iso))
-                                                failed_cnt += 1
-                            self._recompute_task_header(conn, tid)
-
-                    # --- SwiftC ---
-                    if mp.get("swiftc_sku"):
-                        sc_sku = mp["swiftc_sku"]
-                        sc_pending = []
-                        for tgt in targets["swiftc"]:
-                            tc = tgt["target_code"]
-                            d = target_deltas.get(("swiftc", tc, bc), 0)
-                            if d != 0:
-                                sc_pending.append((tc, d))
-                        if sc_pending:
-                            tid = f"BC-SC-{uuid.uuid4().hex[:8]}"
-                            conn.execute("INSERT INTO tasks VALUES (?, 'broadcast', ?, 'swiftc', ?, 'queued', 0, 0, 0, 0, ?, '', ?)", (tid, trigger, bc, dry_flag, now_iso))
-                            to_write = []
-                            for tc, d in sc_pending:
-                                try:
-                                    found, f_skus, _, _, _ = self._swiftc_chunked_read(tc, [sc_sku])
-                                    if sc_sku in f_skus:
-                                        requeue_ev_ids.update(ev_by_key.get(("swiftc", tc, bc), []))
-                                        continue
-                                    if sc_sku not in found:
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, NULL, 'skipped', 'warehouse_sku_missing', ?, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, tc, bc, sc_sku, d, dry_flag, now_iso))
-                                        skipped_cnt += 1
-                                        continue
-                                    tq = max(0, found[sc_sku] + d)
-                                    to_write.append({"store_code": tc, "sku_id": sc_sku, "spu_id": mp.get("swiftc_spu") or sc_sku, "barcode": bc, "delta": d, "target_qty": tq})
-                                except Exception as e:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, NULL, 'failed', ?, ?, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, tc, bc, sc_sku, d, str(e), dry_flag, now_iso))
-                                    failed_cnt += 1
-                            if to_write:
-                                if not real_w:
-                                    for r in to_write:
-                                        conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, r["store_code"], bc, sc_sku, r["delta"], r["target_qty"], now_iso))
-                                        conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('swiftc', ?, ?, ?, ?, 1, 0, ?, ?)", (r["store_code"], bc, r["delta"], r["target_qty"], tid, now_iso))
-                                        dry_cnt += 1
-                                else:
-                                    try:
-                                        resp = self.gw.swiftc_abs_write(to_write, operator=TOOL_OPERATOR, operator_uid=TOOL_UID)
-                                        for rr, orig in zip(resp.get("row_results") or [], to_write):
-                                            if rr.get("ok"):
-                                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, sc_sku, orig["delta"], orig["target_qty"], now_iso))
-                                                conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('swiftc', ?, ?, ?, ?, 0, 0, ?, ?)", (orig["store_code"], bc, orig["delta"], orig["target_qty"], tid, now_iso))
-                                                written += 1
-                                            else:
-                                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, sc_sku, orig["delta"], orig["target_qty"], str(rr.get("error", "")), now_iso))
-                                                failed_cnt += 1
-                                    except Exception as e:
-                                        for orig in to_write:
-                                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", tid, orig["store_code"], bc, sc_sku, orig["delta"], orig["target_qty"], str(e), now_iso))
-                                            failed_cnt += 1
-                            self._recompute_task_header(conn, tid)
-
-                for eid in ev_ids:
-                    if eid in requeue_ev_ids:
-                        conn.execute("UPDATE pending_events SET status='queued', retry_count=retry_count+1 WHERE id=?", (eid,))
-                    else:
-                        conn.execute("UPDATE pending_events SET status='done' WHERE id=?", (eid,))
-
-                stats = {"events": len(ev_ids), "written": written, "dry": dry_cnt, "failed": failed_cnt, "skipped": skipped_cnt, "batchSkipped": batch_skipped}
+                if ev_ids:
+                    conn.executemany("UPDATE pending_events SET status='done' WHERE id=?", [(i,) for i in ev_ids])
+                if def_ids:
+                    conn.executemany("UPDATE deferred_target_deltas SET status='done' WHERE id=?", [(i,) for i in def_ids])
+                for pf, sc, tc, bc, d in new_deferred:
+                    conn.execute(
+                        "INSERT INTO deferred_target_deltas (platform, store_code, target_code, barcode, delta, status, created_at) VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+                        (pf, sc, tc, bc, d, now_iso),
+                    )
+                stats = {"events": len(ev_ids) + len(def_ids), "written": written, "dry": dry_cnt, "failed": failed_cnt, "skipped": skipped_cnt, "batchSkipped": batch_skipped}
                 msg = f"广播完成：真写 {written} / 演练 {dry_cnt} / 跳过 {skipped_cnt} / 失败 {failed_cnt}"
                 self._record_job(conn, "broadcaster", "ok", msg, stats, now_iso)
                 conn.commit()
@@ -855,19 +1195,24 @@ class SyncEngine:
             try:
                 base_wh = self._base_store_code(conn)
                 targets = self._active_targets(conn)
-                # 只校准有 riverb_sku 且非组合父的商品（捷通独有品跳过！）
                 cal_skus = [dict(r) for r in conn.execute("SELECT * FROM sku_mapping WHERE riverb_sku IS NOT NULL AND is_combo_parent = 0 ORDER BY barcode ASC").fetchall()]
+                allow_set = self._get_allowlist_set(conn)
+                rcfg = self._get_runtime_cfg(conn)
             finally:
                 conn.close()
 
+        def is_real_bc(bc: str) -> bool:
+            if self.role == "dev" or rcfg["dry_run"]:
+                return False
+            return bc in allow_set
+
         base_resp = self.gw.riverb_export_warehouse_stock(base_wh)
-        base_by_sku = {str(it["sku_id"]): float(it["qty"]) for it in (base_resp.get("items") or [])}
+        base_by_sku = {str(it["sku_id"]): Decimal(str(it["qty"])) for it in (base_resp.get("items") or [])}
 
         written = dry_cnt = failed_cnt = skipped_cnt = batch_skipped = 0
         clamped_cnt = rounded_cnt = reread_retried = reread_retry_ok = unrun = 0
         budget_hit = False
 
-        # 预拉取各目标仓/店初始快照
         rb_targets = [t for t in targets["riverb"] if t["target_code"] != base_wh]
         rb_snaps: dict[str, dict[str, dict[str, Any]]] = {}
         for t in rb_targets:
@@ -875,226 +1220,381 @@ class SyncEngine:
             exp = self.gw.riverb_export_warehouse_stock(wh)
             rb_snaps[wh] = {str(it["sku_id"]): it for it in (exp.get("items") or [])}
 
+        # 1) RiverB 校准（按仓批量重读 + 按仓合批写 <=500）
+        rb_tid = f"CAL-RB-{uuid.uuid4().hex[:8]}"
         with self.db.lock:
             conn = self.db.connect()
             try:
-                # 1) RiverB 校准
-                rb_tid = f"CAL-RB-{uuid.uuid4().hex[:8]}"
                 conn.execute("INSERT INTO tasks VALUES (?, 'calibration', ?, 'riverb', NULL, 'queued', 0, 0, 0, 0, 0, '', ?)", (rb_tid, trigger, now_iso))
-                for t in rb_targets:
-                    wh = t["target_code"]
-                    scode = t["store_code"]
-                    if budget_deadline is not None and time.monotonic() >= budget_deadline:
-                        budget_hit = True
-                        unrun += 1
-                        continue
-                    snap = rb_snaps[wh]
-                    diff_rows = []
-                    for mp in cal_skus:
-                        bc = mp["barcode"]
-                        rsku = mp["riverb_sku"]
-                        if rsku not in base_by_sku:
-                            continue
-                        if rsku not in snap:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, 'skipped', 'warehouse_sku_missing', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, bc, rsku, now_iso))
-                            skipped_cnt += 1
-                            continue
-                        entry = snap[rsku]
-                        # 顺序铁律 1：批次品过滤在前（零额外请求，跳过≠失败，不进钳制/取整统计）
-                        if is_batch_flag(entry.get("is_batch_managed")):
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, 'skipped', 'batch_managed_skip', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, bc, rsku, now_iso))
-                            skipped_cnt += 1
-                            batch_skipped += 1
-                            continue
-                        base_q = base_by_sku[rsku]
-                        snap_q = float(entry["qty"])
-                        if clamp_and_round_riverb(base_q) != clamp_and_round_riverb(snap_q) or base_q != snap_q:
-                            diff_rows.append((mp, base_q, snap_q))
-                    if not diff_rows:
-                        continue
-                    sku_list = [x[0]["riverb_sku"] for x in diff_rows]
+                conn.commit()
+            finally:
+                conn.close()
+
+        for t in rb_targets:
+            wh = t["target_code"]
+            scode = t["store_code"]
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                budget_hit = True
+                unrun += 1
+                continue
+            snap = rb_snaps[wh]
+            diff_rows = []
+            wh_sql_items: list[tuple[Any, ...]] = []
+            for mp in cal_skus:
+                bc = mp["barcode"]
+                rsku = mp["riverb_sku"]
+                if rsku not in base_by_sku:
+                    continue
+                if rsku not in snap:
+                    wh_sql_items.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", scode, wh, bc, rsku, None, None, None, "skipped", "warehouse_sku_missing", 0, now_iso))
+                    skipped_cnt += 1
+                    continue
+                entry = snap[rsku]
+                if is_batch_flag(entry.get("is_batch_managed")):
+                    wh_sql_items.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", scode, wh, bc, rsku, None, None, None, "skipped", "batch_managed_skip", 0, now_iso))
+                    skipped_cnt += 1
+                    batch_skipped += 1
+                    continue
+                base_q = base_by_sku[rsku]
+                snap_q = Decimal(str(entry["qty"]))
+                if clamp_and_round_riverb(base_q) != clamp_and_round_riverb(snap_q) or base_q != snap_q:
+                    diff_rows.append((mp, base_q, snap_q))
+
+            if wh_sql_items:
+                with self.db.lock:
+                    conn = self.db.connect()
                     try:
-                        reread_map, rt, rok, b_out = self._reread_riverb_with_retry(wh, sku_list, budget_deadline)
-                        reread_retried += rt
-                        reread_retry_ok += rok
-                        if b_out:
-                            budget_hit = True
-                            unrun += 1
-                            continue
-                    except Exception as e:
-                        # fail-safe: 绝不写旧值
+                        conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", wh_sql_items)
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            if not diff_rows:
+                continue
+            sku_list = [x[0]["riverb_sku"] for x in diff_rows]
+            try:
+                reread_map, rt, rok, b_out = self._reread_riverb_with_retry(wh, sku_list, budget_deadline)
+                reread_retried += rt
+                reread_retry_ok += rok
+                if b_out:
+                    budget_hit = True
+                    unrun += 1
+                    continue
+            except Exception as e:
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
                         for mp, _, _ in diff_rows:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, mp["barcode"], mp["riverb_sku"], f"reread_failed:{e}", now_iso))
+                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, mp["barcode"], mp["riverb_sku"], f"reread_failed:{e}", now_iso))
                             failed_cnt += 1
-                        continue
+                        conn.commit()
+                    finally:
+                        conn.close()
+                continue
 
-                    real_batch = []
-                    for mp, base_q, snap_q in diff_rows:
-                        bc = mp["barcode"]
-                        rsku = mp["riverb_sku"]
-                        if rsku not in reread_map:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, 'skipped', 'warehouse_sku_missing', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, bc, rsku, now_iso))
-                            skipped_cnt += 1
-                            continue
-                        if is_batch_flag(reread_map[rsku].get("is_batch_managed")):
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, NULL, NULL, 'skipped', 'batch_managed_skip', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, bc, rsku, now_iso))
-                            skipped_cnt += 1
-                            batch_skipped += 1
-                            continue
-                        reread_q = float(reread_map[rsku]["qty"])
-                        raw_target = base_q + (reread_q - snap_q)
-                        if raw_target < 0 or raw_target > 99999:
-                            clamped_cnt += 1
-                        clamped_v = max(0.0, min(99999.0, raw_target))
-                        if clamped_v != int(clamped_v):
-                            rounded_cnt += 1
-                        target_qty = int(round(clamped_v))
-                        delta = int(round(target_qty - reread_q))
-                        real_w = self._is_real_write(conn, bc)
-                        if not real_w:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, scode, wh, bc, rsku, delta, target_qty, now_iso))
-                            conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('riverb', ?, ?, ?, ?, 1, 0, ?, ?)", (wh, bc, delta, target_qty, rb_tid, now_iso))
-                            dry_cnt += 1
-                        else:
-                            real_batch.append({"store_code": scode, "warehouse_code": wh, "sku_id": rsku, "barcode": bc, "delta": delta, "target_qty": target_qty})
+            real_batch: list[dict[str, Any]] = []
+            post_reread_sql: list[tuple[Any, ...]] = []
+            for mp, base_q, snap_q in diff_rows:
+                bc = mp["barcode"]
+                rsku = mp["riverb_sku"]
+                if rsku not in reread_map:
+                    post_reread_sql.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", scode, wh, bc, rsku, None, None, None, "skipped", "warehouse_sku_missing", 0, now_iso))
+                    skipped_cnt += 1
+                    continue
+                if is_batch_flag(reread_map[rsku].get("is_batch_managed")):
+                    post_reread_sql.append((f"TI-{uuid.uuid4().hex[:10]}", rb_tid, "riverb", scode, wh, bc, rsku, None, None, None, "skipped", "batch_managed_skip", 0, now_iso))
+                    skipped_cnt += 1
+                    batch_skipped += 1
+                    continue
+                reread_q = Decimal(str(reread_map[rsku]["qty"]))
+                raw_target = base_q + (reread_q - snap_q)
+                if raw_target < Decimal("0") or raw_target > Decimal("99999"):
+                    clamped_cnt += 1
+                clamped_v = max(Decimal("0"), min(Decimal("99999"), raw_target))
+                if clamped_v != clamped_v.to_integral_value():
+                    rounded_cnt += 1
+                target_qty = int(clamped_v.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                delta = int((Decimal(target_qty) - reread_q).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                iid = f"TI-{uuid.uuid4().hex[:10]}"
+                if not is_real_bc(bc):
+                    post_reread_sql.append((iid, rb_tid, "riverb", scode, wh, bc, rsku, delta, float(reread_q), target_qty, "success", "dry_run", 1, now_iso))
+                    dry_cnt += 1
+                else:
+                    post_reread_sql.append((iid, rb_tid, "riverb", scode, wh, bc, rsku, delta, float(reread_q), target_qty, "inflight", "", 0, now_iso))
+                    real_batch.append({"item_id": iid, "store_code": scode, "warehouse_code": wh, "sku_id": rsku, "barcode": bc, "delta": delta, "target_qty": target_qty})
 
-                    for i in range(0, len(real_batch), 500):
-                        if budget_deadline is not None and time.monotonic() >= budget_deadline:
-                            budget_hit = True
-                            unrun += 1
-                            break
-                        chunk = real_batch[i : i + 500]
+            if post_reread_sql:
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
+                        conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", post_reread_sql)
+                        for row_t in post_reread_sql:
+                            if row_t[10] == "success" and row_t[12] == 1:
+                                self._ensure_ledger_once(conn, "riverb", wh, row_t[5], row_t[7], row_t[9], 1, rb_tid, now_iso)
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            for i in range(0, len(real_batch), 500):
+                chunk = real_batch[i : i + 500]
+                if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                    budget_hit = True
+                    unrun += 1
+                    with self.db.lock:
+                        conn = self.db.connect()
                         try:
-                            resp = self.gw.riverb_abs_write(
-                                [{"warehouse_code": r["warehouse_code"], "sku_id": r["sku_id"], "barcode": r["barcode"], "target_qty": r["target_qty"]} for r in chunk],
-                                f"{REASON_PREFIX}{rb_tid}",
-                                operator=TOOL_OPERATOR,
-                            )
+                            for orig in chunk:
+                                conn.execute("UPDATE task_items SET status='skipped', reason='budget_deferred' WHERE item_id=?", (orig["item_id"],))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    break
+                try:
+                    resp = self.gw.riverb_abs_write(
+                        [{"warehouse_code": r["warehouse_code"], "sku_id": r["sku_id"], "barcode": r["barcode"], "target_qty": r["target_qty"]} for r in chunk],
+                        f"{REASON_PREFIX}{rb_tid}",
+                        operator=TOOL_OPERATOR,
+                    )
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
                             for rr, orig in zip(resp.get("row_results") or [], chunk):
                                 if rr.get("ok"):
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, orig["store_code"], wh, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], now_iso))
-                                    conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('riverb', ?, ?, ?, ?, 0, 0, ?, ?)", (wh, orig["barcode"], orig["delta"], orig["target_qty"], rb_tid, now_iso))
+                                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "riverb", wh, orig["barcode"], orig["delta"], orig["target_qty"], 0, rb_tid, now_iso)
                                     written += 1
                                 else:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, orig["store_code"], wh, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], str(rr.get("error", "")), now_iso))
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
                                     failed_cnt += 1
-                        except Exception as e:
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception as e:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
                             for orig in chunk:
-                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'riverb', ?, ?, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", rb_tid, orig["store_code"], wh, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], str(e), now_iso))
-                                failed_cnt += 1
+                                if self._verify_item_applied_upstream("riverb", wh, orig["sku_id"], orig["barcode"], orig["delta"], orig["target_qty"], rb_tid, since_iso=now_iso[:10] + "T00:00:00Z"):
+                                    conn.execute("UPDATE task_items SET status='success', reason='reconciled_after_504' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "riverb", wh, orig["barcode"], orig["delta"], orig["target_qty"], 0, rb_tid, now_iso)
+                                    written += 1
+                                else:
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
+                                    failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
                 self._recompute_task_header(conn, rb_tid)
+                conn.commit()
+            finally:
+                conn.close()
 
-                # 2) SwiftC 校准（双维分片 + 失败片隔离 + 全片失败 fail-safe）
-                sc_tid = f"CAL-SC-{uuid.uuid4().hex[:8]}"
+        # 2) SwiftC 校准（按店双维分片 + 按店合批写）
+        sc_tid = f"CAL-SC-{uuid.uuid4().hex[:8]}"
+        sc_cal_skus = [mp for mp in cal_skus if mp.get("swiftc_sku") and mp["riverb_sku"] in base_by_sku]
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
                 conn.execute("INSERT INTO tasks VALUES (?, 'calibration', ?, 'swiftc', NULL, 'queued', 0, 0, 0, 0, 0, '', ?)", (sc_tid, trigger, now_iso))
-                sc_cal_skus = [mp for mp in cal_skus if mp.get("swiftc_sku") and mp["riverb_sku"] in base_by_sku]
-                for t in targets["swiftc"]:
-                    st_code = t["target_code"]
-                    if budget_deadline is not None and time.monotonic() >= budget_deadline:
-                        budget_hit = True
-                        unrun += 1
-                        continue
-                    if not sc_cal_skus:
-                        continue
-                    sku_list = [mp["swiftc_sku"] for mp in sc_cal_skus]
+                conn.commit()
+            finally:
+                conn.close()
+
+        for t in targets["swiftc"]:
+            st_code = t["target_code"]
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                budget_hit = True
+                unrun += 1
+                continue
+            if not sc_cal_skus:
+                continue
+            sku_list = [mp["swiftc_sku"] for mp in sc_cal_skus]
+            try:
+                cur_map, failed_skus, rt, rok, b_out = self._swiftc_chunked_read(st_code, sku_list, retry_transient=True, budget_deadline=budget_deadline)
+                reread_retried += rt
+                reread_retry_ok += rok
+                if b_out:
+                    budget_hit = True
+                    unrun += 1
+                    continue
+            except Exception as e:
+                with self.db.lock:
+                    conn = self.db.connect()
                     try:
-                        cur_map, failed_skus, rt, rok, b_out = self._swiftc_chunked_read(st_code, sku_list, retry_transient=True, budget_deadline=budget_deadline)
-                        reread_retried += rt
-                        reread_retry_ok += rok
-                        if b_out:
-                            budget_hit = True
-                            unrun += 1
-                            continue
-                    except Exception as e:
                         for mp in sc_cal_skus:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, NULL, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, mp["barcode"], mp["swiftc_sku"], f"all_chunks_failed:{e}", now_iso))
+                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, NULL, NULL, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, mp["barcode"], mp["swiftc_sku"], f"all_chunks_failed:{e}", now_iso))
                             failed_cnt += 1
-                        continue
+                        conn.commit()
+                    finally:
+                        conn.close()
+                continue
 
-                    to_write = []
-                    for mp in sc_cal_skus:
-                        bc = mp["barcode"]
-                        ssku = mp["swiftc_sku"]
-                        if ssku in failed_skus:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, NULL, NULL, 'failed', 'chunk_read_failed', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, bc, ssku, now_iso))
-                            failed_cnt += 1
-                            continue
-                        if ssku not in cur_map:
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, NULL, NULL, 'skipped', 'warehouse_sku_missing', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, bc, ssku, now_iso))
-                            skipped_cnt += 1
-                            continue
-                        target_qty = clamp_and_round_riverb(base_by_sku[mp["riverb_sku"]])
-                        cur_q = cur_map[ssku]
-                        if target_qty == cur_q:
-                            continue
-                        delta = target_qty - cur_q
-                        if not self._is_real_write(conn, bc):
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, bc, ssku, delta, target_qty, now_iso))
-                            conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('swiftc', ?, ?, ?, ?, 1, 0, ?, ?)", (st_code, bc, delta, target_qty, sc_tid, now_iso))
-                            dry_cnt += 1
-                        else:
-                            to_write.append({"store_code": st_code, "sku_id": ssku, "spu_id": mp.get("swiftc_spu") or ssku, "barcode": bc, "delta": delta, "target_qty": target_qty})
-                    if to_write:
+            to_write: list[dict[str, Any]] = []
+            sc_sql: list[tuple[Any, ...]] = []
+            for mp in sc_cal_skus:
+                bc = mp["barcode"]
+                ssku = mp["swiftc_sku"]
+                if ssku in failed_skus:
+                    sc_sql.append((f"TI-{uuid.uuid4().hex[:10]}", sc_tid, "swiftc", st_code, None, bc, ssku, None, None, None, "failed", "chunk_read_failed", 0, now_iso))
+                    failed_cnt += 1
+                    continue
+                if ssku not in cur_map:
+                    sc_sql.append((f"TI-{uuid.uuid4().hex[:10]}", sc_tid, "swiftc", st_code, None, bc, ssku, None, None, None, "skipped", "warehouse_sku_missing", 0, now_iso))
+                    skipped_cnt += 1
+                    continue
+                target_qty = clamp_and_round_riverb(base_by_sku[mp["riverb_sku"]])
+                cur_q = cur_map[ssku]
+                if target_qty == cur_q:
+                    continue
+                delta = target_qty - cur_q
+                iid = f"TI-{uuid.uuid4().hex[:10]}"
+                if not is_real_bc(bc):
+                    sc_sql.append((iid, sc_tid, "swiftc", st_code, None, bc, ssku, delta, float(cur_q), target_qty, "success", "dry_run", 1, now_iso))
+                    dry_cnt += 1
+                else:
+                    sc_sql.append((iid, sc_tid, "swiftc", st_code, None, bc, ssku, delta, float(cur_q), target_qty, "inflight", "", 0, now_iso))
+                    to_write.append({"item_id": iid, "store_code": st_code, "sku_id": ssku, "spu_id": mp.get("swiftc_spu") or ssku, "barcode": bc, "delta": delta, "target_qty": target_qty})
+
+            if sc_sql:
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
+                        conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", sc_sql)
+                        for row_t in sc_sql:
+                            if row_t[10] == "success" and row_t[12] == 1:
+                                self._ensure_ledger_once(conn, "swiftc", st_code, row_t[5], row_t[7], row_t[9], 1, sc_tid, now_iso)
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            if to_write:
+                try:
+                    resp = self.gw.swiftc_abs_write(
+                        [{"store_code": r["store_code"], "sku_id": r["sku_id"], "spu_id": r["spu_id"], "barcode": r["barcode"], "target_qty": r["target_qty"]} for r in to_write],
+                        operator=TOOL_OPERATOR,
+                        operator_uid=TOOL_UID,
+                    )
+                    with self.db.lock:
+                        conn = self.db.connect()
                         try:
-                            resp = self.gw.swiftc_abs_write(to_write, operator=TOOL_OPERATOR, operator_uid=TOOL_UID)
                             for rr, orig in zip(resp.get("row_results") or [], to_write):
                                 if rr.get("ok"):
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], now_iso))
-                                    conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('swiftc', ?, ?, ?, ?, 0, 0, ?, ?)", (st_code, orig["barcode"], orig["delta"], orig["target_qty"], sc_tid, now_iso))
+                                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "swiftc", st_code, orig["barcode"], orig["delta"], orig["target_qty"], 0, sc_tid, now_iso)
                                     written += 1
                                 else:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], str(rr.get("error", "")), now_iso))
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
                                     failed_cnt += 1
-                        except Exception as e:
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception as e:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
                             for orig in to_write:
-                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'swiftc', ?, NULL, ?, ?, ?, ?, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", sc_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], orig["target_qty"], str(e), now_iso))
+                                conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
                                 failed_cnt += 1
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
                 self._recompute_task_header(conn, sc_tid)
+                conn.commit()
+            finally:
+                conn.close()
 
-                # 3) CloudX 校准（增量语义）
-                cx_tid = f"CAL-CX-{uuid.uuid4().hex[:8]}"
+        # 3) CloudX 校准
+        cx_tid = f"CAL-CX-{uuid.uuid4().hex[:8]}"
+        cx_cal_skus = [mp for mp in cal_skus if mp.get("cloudx_sku") and mp["riverb_sku"] in base_by_sku]
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
                 conn.execute("INSERT INTO tasks VALUES (?, 'calibration', ?, 'cloudx', NULL, 'queued', 0, 0, 0, 0, 0, '', ?)", (cx_tid, trigger, now_iso))
-                cx_cal_skus = [mp for mp in cal_skus if mp.get("cloudx_sku") and mp["riverb_sku"] in base_by_sku]
-                for t in targets["cloudx"]:
-                    st_code = t["target_code"]
-                    if budget_deadline is not None and time.monotonic() >= budget_deadline:
-                        budget_hit = True
-                        unrun += 1
-                        continue
-                    cur_resp = self.gw.cloudx_read_stock(st_code)
-                    cur_map = {str(it["sku_id"]): int(round(float(it["qty"]))) for it in (cur_resp.get("items") or [])}
-                    to_write = []
-                    for mp in cx_cal_skus:
-                        bc = mp["barcode"]
-                        csku = mp["cloudx_sku"]
-                        if csku not in cur_map:
-                            continue
-                        delta = clamp_and_round_riverb(base_by_sku[mp["riverb_sku"]]) - cur_map[csku]
-                        if delta == 0:
-                            continue
-                        if not self._is_real_write(conn, bc):
-                            conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'success', 'dry_run', 1, ?)", (f"TI-{uuid.uuid4().hex[:10]}", cx_tid, st_code, bc, csku, delta, now_iso))
-                            conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('cloudx', ?, ?, ?, NULL, 1, 0, ?, ?)", (st_code, bc, delta, cx_tid, now_iso))
-                            dry_cnt += 1
-                        else:
-                            to_write.append({"store_code": st_code, "sku_id": csku, "barcode": bc, "delta": delta})
-                    if to_write:
+                conn.commit()
+            finally:
+                conn.close()
+
+        for t in targets["cloudx"]:
+            st_code = t["target_code"]
+            if budget_deadline is not None and time.monotonic() >= budget_deadline:
+                budget_hit = True
+                unrun += 1
+                continue
+            cur_resp = self.gw.cloudx_read_stock(st_code)
+            cur_map = {str(it["sku_id"]): clamp_and_round_riverb(Decimal(str(it["qty"]))) for it in (cur_resp.get("items") or [])}
+            to_write_cx: list[dict[str, Any]] = []
+            cx_sql: list[tuple[Any, ...]] = []
+            for mp in cx_cal_skus:
+                bc = mp["barcode"]
+                csku = mp["cloudx_sku"]
+                if csku not in cur_map:
+                    continue
+                delta = clamp_and_round_riverb(base_by_sku[mp["riverb_sku"]]) - cur_map[csku]
+                if delta == 0:
+                    continue
+                iid = f"TI-{uuid.uuid4().hex[:10]}"
+                if not is_real_bc(bc):
+                    cx_sql.append((iid, cx_tid, "cloudx", st_code, None, bc, csku, delta, float(cur_map[csku]), None, "success", "dry_run", 1, now_iso))
+                    dry_cnt += 1
+                else:
+                    cx_sql.append((iid, cx_tid, "cloudx", st_code, None, bc, csku, delta, float(cur_map[csku]), None, "inflight", "", 0, now_iso))
+                    to_write_cx.append({"item_id": iid, "store_code": st_code, "sku_id": csku, "barcode": bc, "delta": delta})
+
+            if cx_sql:
+                with self.db.lock:
+                    conn = self.db.connect()
+                    try:
+                        conn.executemany("INSERT INTO task_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", cx_sql)
+                        for row_t in cx_sql:
+                            if row_t[10] == "success" and row_t[12] == 1:
+                                self._ensure_ledger_once(conn, "cloudx", st_code, row_t[5], row_t[7], None, 1, cx_tid, now_iso)
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            if to_write_cx:
+                try:
+                    resp = self.gw.cloudx_delta_write(
+                        [{"store_code": r["store_code"], "sku_id": r["sku_id"], "barcode": r["barcode"], "delta": r["delta"]} for r in to_write_cx],
+                        f"{REASON_PREFIX}{cx_tid}",
+                    )
+                    with self.db.lock:
+                        conn = self.db.connect()
                         try:
-                            resp = self.gw.cloudx_delta_write(to_write, f"{REASON_PREFIX}{cx_tid}")
-                            for rr, orig in zip(resp.get("row_results") or [], to_write):
+                            for rr, orig in zip(resp.get("row_results") or [], to_write_cx):
                                 if rr.get("ok"):
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'success', '', 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", cx_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], now_iso))
-                                    conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('cloudx', ?, ?, ?, NULL, 0, 0, ?, ?)", (st_code, orig["barcode"], orig["delta"], cx_tid, now_iso))
+                                    conn.execute("UPDATE task_items SET status='success', reason='' WHERE item_id=?", (orig["item_id"],))
+                                    self._ensure_ledger_once(conn, "cloudx", st_code, orig["barcode"], orig["delta"], None, 0, cx_tid, now_iso)
                                     written += 1
                                 else:
-                                    conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", cx_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], str(rr.get("error", "")), now_iso))
+                                    conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(rr.get("error", "")), orig["item_id"]))
                                     failed_cnt += 1
-                        except Exception as e:
-                            for orig in to_write:
-                                conn.execute("INSERT INTO task_items VALUES (?, ?, 'cloudx', ?, NULL, ?, ?, ?, NULL, 'failed', ?, 0, ?)", (f"TI-{uuid.uuid4().hex[:10]}", cx_tid, st_code, orig["barcode"], orig["sku_id"], orig["delta"], str(e), now_iso))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                except Exception as e:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            for orig in to_write_cx:
+                                conn.execute("UPDATE task_items SET status='failed', reason=? WHERE item_id=?", (str(e), orig["item_id"]))
                                 failed_cnt += 1
-                self._recompute_task_header(conn, cx_tid)
+                            conn.commit()
+                        finally:
+                            conn.close()
 
+        with self.db.lock:
+            conn = self.db.connect()
+            try:
+                self._recompute_task_header(conn, cx_tid)
                 stats = {
                     "written": written,
                     "dry": dry_cnt,
@@ -1135,7 +1635,6 @@ class SyncEngine:
                 scope_rows = conn.execute("SELECT barcode, riverb_sku, swiftc_sku, cloudx_sku FROM sku_mapping WHERE is_combo_parent = 0").fetchall()
                 scope_set = {r["barcode"] for r in scope_rows if (r["riverb_sku"] or r["swiftc_sku"] or r["cloudx_sku"])}
 
-                # 近 7 天真实写失败条码（仅用于新增资格池，绝不用于移除基准！）
                 cutoff_7d = (datetime.date.fromisoformat(today) - datetime.timedelta(days=7)).isoformat()
                 failed_7d = {
                     r["barcode"]
@@ -1157,7 +1656,6 @@ class SyncEngine:
                         shrink_triggered = True
 
                 if shrink_triggered:
-                    # 萎缩夜：跳过全部移除、告警、且绝不刷新健康基线！
                     self._set_attention(
                         conn,
                         "wl-scope-shrink",
@@ -1169,11 +1667,11 @@ class SyncEngine:
                         now_iso,
                     )
                     removed: list[str] = []
-                    new_pending = pending
+                    # 即使在萎缩夜，若某商品已重新回到同步范围也应清除待移除标记
+                    new_pending = {bc: dt for bc, dt in pending.items() if bc not in scope_set}
                 else:
                     self._clear_attention(conn, "wl-scope-shrink")
                     self.db.kv_set(conn, "wl_scope_baseline", len(scope_set), now_iso)
-                    # 移除基准 = 当晨同步范围全集（绝非 qualified_pool！）
                     removal_cands = sorted(current_wl - scope_set)
                     removed = []
                     new_pending = {}
@@ -1189,7 +1687,6 @@ class SyncEngine:
                 backlog = max(0, len(add_cands) - len(added))
                 expected_wl = sorted((current_wl - set(removed)) | set(added))
 
-                # 写入前备份 -> 写入 -> 回读一致性断言 -> 不一致回滚
                 self.db.kv_set(conn, "wl_daily_backup", wl_obj, now_iso)
                 self.db.kv_set(conn, "allowed_write_barcodes", {"barcodes": expected_wl, "updated_at": now_iso, "operator": "whitelist_daily"}, now_iso)
                 readback = sorted(set((self.db.kv_get(conn, "allowed_write_barcodes", {}) or {}).get("barcodes") or []))
@@ -1214,51 +1711,110 @@ class SyncEngine:
             finally:
                 conn.close()
 
-    # ------------------ 任务失败重试 ------------------
+    # ------------------ 任务失败重试（并发串行化 + 504 幂等对账） ------------------
 
     def retry_task(self, task_id: str, now_iso: str) -> dict[str, Any]:
-        with self.db.lock:
-            conn = self.db.connect()
-            try:
-                t = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-                if not t:
-                    raise KeyError(f"task not found: {task_id}")
-                failed_items = [dict(r) for r in conn.execute("SELECT * FROM task_items WHERE task_id=? AND status='failed'", (task_id,)).fetchall()]
-                if not failed_items:
-                    return dict(t)
-                for it in failed_items:
-                    pf = it["platform"]
-                    bc = it["barcode"]
-                    real_w = self._is_real_write(conn, bc)
-                    if not real_w:
-                        conn.execute("UPDATE task_items SET status='success', reason='dry_run_retry', dry_run=1 WHERE item_id=?", (it["item_id"],))
-                        continue
-                    try:
-                        if pf == "cloudx":
-                            resp = self.gw.cloudx_delta_write([{"store_code": it["store_code"], "sku_id": it["sku_id"], "barcode": bc, "delta": int(it["delta"])}], f"{REASON_PREFIX}{task_id}:retry")
-                            rr = (resp.get("row_results") or [{}])[0]
-                            if rr.get("ok"):
-                                conn.execute("UPDATE task_items SET status='success', reason='', dry_run=0 WHERE item_id=?", (it["item_id"],))
-                                conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('cloudx', ?, ?, ?, NULL, 0, 0, ?, ?)", (it["store_code"], bc, int(it["delta"]), task_id, now_iso))
-                        elif pf == "riverb":
-                            wh = it["warehouse_code"] or it["store_code"]
-                            tq = clamp_and_round_riverb(it["target_qty"] if it["target_qty"] is not None else 0)
-                            resp = self.gw.riverb_abs_write([{"warehouse_code": wh, "sku_id": it["sku_id"], "barcode": bc, "target_qty": tq}], f"{REASON_PREFIX}{task_id}:retry", operator=TOOL_OPERATOR)
-                            rr = (resp.get("row_results") or [{}])[0]
-                            if rr.get("ok"):
-                                conn.execute("UPDATE task_items SET status='success', reason='', dry_run=0 WHERE item_id=?", (it["item_id"],))
-                                conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('riverb', ?, ?, ?, ?, 0, 0, ?, ?)", (wh, bc, int(it["delta"] or 0), tq, task_id, now_iso))
-                        elif pf == "swiftc":
-                            tq = max(0, int(it["target_qty"] or 0))
-                            resp = self.gw.swiftc_abs_write([{"store_code": it["store_code"], "sku_id": it["sku_id"], "spu_id": it["sku_id"], "barcode": bc, "target_qty": tq}], operator=TOOL_OPERATOR, operator_uid=TOOL_UID)
-                            rr = (resp.get("row_results") or [{}])[0]
-                            if rr.get("ok"):
-                                conn.execute("UPDATE task_items SET status='success', reason='', dry_run=0 WHERE item_id=?", (it["item_id"],))
-                                conn.execute("INSERT INTO write_ledger (platform, target_code, barcode, delta, target_qty, dry_run, consumed, task_id, created_at) VALUES ('swiftc', ?, ?, ?, ?, 0, 0, ?, ?)", (it["store_code"], bc, int(it["delta"] or 0), tq, task_id, now_iso))
-                    except Exception as e:
-                        conn.execute("UPDATE task_items SET reason=? WHERE item_id=?", (str(e), it["item_id"]))
-                updated = self._recompute_task_header(conn, task_id)
-                conn.commit()
-                return updated
-            finally:
-                conn.close()
+        with self.retry_lock:
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    t = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+                    if not t:
+                        raise KeyError(f"task not found: {task_id}")
+                    failed_items = [dict(r) for r in conn.execute("SELECT * FROM task_items WHERE task_id=? AND status='failed'", (task_id,)).fetchall()]
+                    if not failed_items:
+                        return dict(t)
+                    mappings = {r["barcode"]: dict(r) for r in conn.execute("SELECT * FROM sku_mapping").fetchall()}
+                    real_flags = {it["item_id"]: self._is_real_write(conn, it["barcode"]) for it in failed_items}
+                finally:
+                    conn.close()
+
+            for it in failed_items:
+                iid = it["item_id"]
+                pf = it["platform"]
+                bc = it["barcode"]
+                tc = it["warehouse_code"] or it["store_code"]
+                if not real_flags[iid]:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            conn.execute("UPDATE task_items SET status='success', reason='dry_run_retry', dry_run=1 WHERE item_id=?", (iid,))
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    continue
+
+                # 重试前先核对前次是否因 504/超时其实已在上游落账！
+                if self._verify_item_applied_upstream(pf, tc, it.get("sku_id"), bc, it.get("delta"), it.get("target_qty"), task_id, since_iso=it["created_at"][:10] + "T00:00:00Z"):
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            conn.execute("UPDATE task_items SET status='success', reason='reconciled_upstream', dry_run=0 WHERE item_id=?", (iid,))
+                            self._ensure_ledger_once(conn, pf, tc, bc, int(it["delta"] or 0), it.get("target_qty"), 0, task_id, now_iso)
+                            conn.commit()
+                        finally:
+                            conn.close()
+                    continue
+
+                retry_tag = f"{REASON_PREFIX}{task_id}:retry:{iid}"
+                try:
+                    if pf == "cloudx":
+                        resp = self.gw.cloudx_delta_write([{"store_code": it["store_code"], "sku_id": it["sku_id"], "barcode": bc, "delta": int(it["delta"])}], retry_tag)
+                        rr = (resp.get("row_results") or [{}])[0]
+                        if rr.get("ok"):
+                            with self.db.lock:
+                                conn = self.db.connect()
+                                try:
+                                    conn.execute("UPDATE task_items SET status='success', reason='', dry_run=0 WHERE item_id=?", (iid,))
+                                    self._ensure_ledger_once(conn, "cloudx", it["store_code"], bc, int(it["delta"]), None, 0, task_id, now_iso)
+                                    conn.commit()
+                                finally:
+                                    conn.close()
+                    elif pf == "riverb":
+                        tq = clamp_and_round_riverb(it["target_qty"] if it["target_qty"] is not None else 0)
+                        resp = self.gw.riverb_abs_write([{"warehouse_code": tc, "sku_id": it["sku_id"], "barcode": bc, "target_qty": tq}], retry_tag, operator=TOOL_OPERATOR)
+                        rr = (resp.get("row_results") or [{}])[0]
+                        if rr.get("ok"):
+                            with self.db.lock:
+                                conn = self.db.connect()
+                                try:
+                                    conn.execute("UPDATE task_items SET status='success', reason='', dry_run=0 WHERE item_id=?", (iid,))
+                                    self._ensure_ledger_once(conn, "riverb", tc, bc, int(it["delta"] or 0), tq, 0, task_id, now_iso)
+                                    conn.commit()
+                                finally:
+                                    conn.close()
+                    elif pf == "swiftc":
+                        spu = (mappings.get(bc) or {}).get("swiftc_spu") or it["sku_id"]
+                        tq = it["target_qty"]
+                        if tq is None:
+                            found, _, _, _, _ = self._swiftc_chunked_read(it["store_code"], [it["sku_id"]])
+                            tq = max(0, found.get(it["sku_id"], 0) + int(it["delta"] or 0))
+                        tq = max(0, int(tq))
+                        resp = self.gw.swiftc_abs_write([{"store_code": it["store_code"], "sku_id": it["sku_id"], "spu_id": spu, "barcode": bc, "target_qty": tq}], operator=TOOL_OPERATOR, operator_uid=TOOL_UID)
+                        rr = (resp.get("row_results") or [{}])[0]
+                        if rr.get("ok"):
+                            with self.db.lock:
+                                conn = self.db.connect()
+                                try:
+                                    conn.execute("UPDATE task_items SET status='success', reason='', target_qty=?, dry_run=0 WHERE item_id=?", (tq, iid))
+                                    self._ensure_ledger_once(conn, "swiftc", it["store_code"], bc, int(it["delta"] or 0), tq, 0, task_id, now_iso)
+                                    conn.commit()
+                                finally:
+                                    conn.close()
+                except Exception as e:
+                    with self.db.lock:
+                        conn = self.db.connect()
+                        try:
+                            conn.execute("UPDATE task_items SET reason=? WHERE item_id=?", (str(e), iid))
+                            conn.commit()
+                        finally:
+                            conn.close()
+
+            with self.db.lock:
+                conn = self.db.connect()
+                try:
+                    updated = self._recompute_task_header(conn, task_id)
+                    conn.commit()
+                    return updated
+                finally:
+                    conn.close()

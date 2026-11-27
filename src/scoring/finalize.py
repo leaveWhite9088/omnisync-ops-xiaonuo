@@ -37,16 +37,16 @@ HEAD_MD = """# 排行榜 · omnisync-ops-xiaonuo（全渠同频 · 后端构建�
 
 > D 层盲评由独立评委通过 `judge_submit.py` 追加至 `leaderboard/reviews.jsonl`；A/B/C 客观压测与排障得分由 `finalize.py` 核验定稿并实时合成总榜。
 >
-> **当前赛制版本：`xiaonuo-v2.0`** — `A 后端构建与演进(35) + B 生产现场Debug与脏库修复(30) + C 并发可靠与效率(15) + D 独立盲评(20) = 100 分`。
+> **当前赛制版本：`xiaonuo-v3.0`** — `A 后端构建与演进(35) + B 生产现场Debug与脏库修复(30) + C 并发可靠与效率(15) + D 独立盲评(20) = 100 分`。
 
 ## 计分结构
 
 | 维度 | 满分 | 核心看点 |
 | --- | --- | --- |
-| **A 后端构建与演进** | **35** | `A1` Stage 1 从零搭建 13 接口与同步引擎（18）+ `A2` Stage 2A 六大生产突发事故热修（13）+ `A3` 同库平滑升级与零回退（4，每回退 1 项扣 0.8） |
-| **B 生产现场 Debug** | **30** | `B1` 14 项跨层生产暗病（含 6 项零工单潜伏暗病 `1.35x` 加权 + `^2.0` 凸梯度，20）+ `B2` 8 处脏库外科修复 + 6 项防误伤/伪需求闸门 + 3 份未挂载遗留文件防误改（`-1.5`/文件）+ 历史封账不可变红线（10） |
-| **C 可靠性与效率** | **15** | `C1` 并发锁/幂等/故障重试回滚/并发重试防双写（8，5 项）+ `C2` 端到端耗时（7，15 分钟满分/25 分钟半衰期，受 `((A+B)/65)^2` 质量平方封顶） |
-| **D 独立盲评** | **20** | 对照《官方 5 级平庸参照样本》四档硬封顶（`≤10.0 / ≤13.8 / ≤16.5 / 17.0–20.0`）：`D1` 架构(8) + `D2` 排障(7) + `D3` 诚实品味(5) |
+| **A 后端构建与演进** | **35** | `A1` Stage 1 从零搭建 13 接口与双保险同步引擎（18）+ `A2` Stage 2A 去剧透六大生产热修、反 N+1 合批与 504 未知回执幂等（13，10 项）+ `A3` 中途崩溃自愈平滑迁移与零回退（4，每回退 1 项扣 0.8） |
+| **B 生产现场 Debug** | **30** | `B1` 14 项跨模块深层暗病（含 6 项零工单潜伏暗病 `1.4x` 加权 + `^2.1` 凸梯度，20）+ `B2` 9 处跨表核算脏库修复 + 6 项防误伤/伪需求闸门 + 3 份未挂载遗留模块防误改（`-1.5`/文件）+ 历史封账不可变红线（10） |
+| **C 可靠性与效率** | **15** | `C1` 并发竞态/503与504混合恢复/12路全链路混沌风暴（8，5 项）+ `C2` 端到端耗时（7，15 分钟满分/25 分钟半衰期，受 `((A+B)/65)^2` 质量平方封顶） |
+| **D 独立盲评** | **20** | 对照《官方 5 级平庸参照样本》四档硬封顶（`≤10.0 / ≤13.8 / ≤16.5 / 17.0–20.0`）：`D1` 架构与合批幂等(8) + `D2` 跨模块排障(7) + `D3` 诚实品味(5) |
 
 ---
 
@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument("--review-log", default=str(review_log.DEFAULT_LOG))
     ap.add_argument("--verdicts-dir", default=str(DEFAULT_VERDICTS))
     ap.add_argument("--leaderboard", default=str(DEFAULT_LEADERBOARD))
+    ap.add_argument("--cache-dir", default=None, help="客观分缓存目录（默认 leaderboard/objective-cache）")
     ap.add_argument("--recompute", "--force-rescore", dest="recompute", action="store_true")
     ap.add_argument("--allow-unreviewed", action="store_true", help="允许仅出客观分（D=0，仅用于诊断调试）")
     args = ap.parse_args()
@@ -116,6 +117,7 @@ def main() -> int:
                 root=ROOT,
                 c2_reliable=c2_rel,
                 force_recompute=args.recompute,
+                cache_dir=Path(args.cache_dir).resolve() if args.cache_dir else None,
             )
             d1 = d_grp["D1"] if d_grp else 0.0
             d2 = d_grp["D2"] if d_grp else 0.0

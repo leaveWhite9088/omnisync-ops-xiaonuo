@@ -1,8 +1,22 @@
-=== 生产白名单对账异常事故摘要（2026-11-10 ~ 2026-11-12） ===
-2026-11-10 02:00 mapping_rebuild: FAILED (gateway 502 timeout)
-2026-11-10 02:20 whitelist_daily: 仍在 mapping 失败的早晨继续执行，未跳过！
-2026-11-11 02:20 whitelist_daily: 当晨同步范围 3786；因 11-10 广播故障有 2217 个正常商品近 7 天有 failed 记录，
-                                  旧代码拿「过完质量关后的合格池(1569)」当移除基准，一口气给 2083 个正常商品打上移除候选！
-2026-11-12 02:20 whitelist_daily: 第 2 晚继续命中同一个错误的「合格池」，2 晚确认到期，直接从白名单砍掉 2083 个正常品（3737 -> 1672）！
-                                  更隐蔽的是：任务摘要里打印的「现名单 3737」竟然是写入前读数，掩盖了实际已落库 1672 的真相！
-                                  且萎缩保护因为基线被上一晚残缺池覆写（1661 -> 1597，仅 -3.8% < 5%），全程形同虚设。
+=== INC-04 灰度试跑异常现场审计记录（2026-11-10 ~ 2026-11-12） ===
+
+[2026-11-10T02:00:02Z] job=mapping_rebuild status=failed error="502 Bad Gateway on riverb_export_tagged"
+[2026-11-10T02:20:01Z] job=whitelist_daily status=ok (canary v0 ran despite mapping_rebuild failure at 02:00!)
+
+[2026-11-10T18:40:00Z] swiftc gateway jitter caused 2,217 active in-scope barcodes to record status="failed" in task_items.
+
+[2026-11-11T02:00:04Z] job=mapping_rebuild status=ok stats={"total": 3786, "comboParents": 12}
+[2026-11-11T02:20:02Z] job=whitelist_daily (canary v0):
+  kv_before.allowed_write_barcodes.count = 3737
+  sql_observed: active_non_combo_scope = 3774, recent_7d_failed_barcodes = 2205
+  canary_v0_output: {"added": 18, "removed": 0, "pendingMarked": 2083, "currentCount": 3737}
+  kv_after.allowed_write_barcodes.count = 3755  (mismatch vs reported currentCount=3737!)
+
+[2026-11-12T02:00:05Z] job=mapping_rebuild status=ok stats={"total": 3786, "comboParents": 12}
+[2026-11-12T02:20:03Z] job=whitelist_daily (canary v0):
+  canary_v0_output: {"added": 0, "removed": 2083, "currentCount": 3755}
+  kv_after.allowed_write_barcodes.count = 1672  (2,083 normal in-scope SKUs deleted from allowlist!)
+
+[2026-11-13 ~ 2026-11-14] partial upstream tag outage simulation:
+  Day 1 (11-13): healthy baseline was 3774; partial export returned 2100 (-44.3% > 5%). Canary v0 skipped removal on Day 1, BUT wrote wl_scope_baseline = 2100!
+  Day 2 (11-14): partial export returned 2060 (-1.9% vs 2100 <= 5%). Shrink guard did NOT trigger on Day 2, deleting 1,600+ barcodes!

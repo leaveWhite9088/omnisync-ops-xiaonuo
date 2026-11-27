@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Level-9 Master 参考实现 — 数据库层与在线平滑迁移（omnisync/db.py）。"""
+"""Level-9 Master 参考实现 — 数据库层与在线平滑迁移（omnisync/db.py · xiaonuo-v3.0）。"""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from typing import Any
 
-SCHEMA_V1 = """
+SCHEMA_V3 = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
@@ -69,6 +69,18 @@ CREATE TABLE IF NOT EXISTS pending_events (
     barcode TEXT NOT NULL,
     delta INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deferred_target_deltas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    store_code TEXT NOT NULL,
+    target_code TEXT NOT NULL,
+    barcode TEXT NOT NULL,
+    delta INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
     created_at TEXT NOT NULL
 );
 
@@ -97,6 +109,7 @@ CREATE TABLE IF NOT EXISTS task_items (
     barcode TEXT NOT NULL,
     sku_id TEXT,
     delta INTEGER,
+    pre_qty REAL,
     target_qty INTEGER,
     status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
@@ -139,6 +152,7 @@ CREATE TABLE IF NOT EXISTS attention_alerts (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_filter ON tasks(type, status, platform, trigger, created_at);
 CREATE INDEX IF NOT EXISTS idx_task_items_task ON task_items(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_task_items_bc ON task_items(barcode, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_items_fail ON task_items(status, created_at, barcode);
 CREATE INDEX IF NOT EXISTS idx_ledger_match ON write_ledger(platform, target_code, barcode, dry_run, consumed);
 """
@@ -148,12 +162,23 @@ class DBManager:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self.lock = threading.RLock()
+        self._anchor_conn: sqlite3.Connection | None = None
         self.init_and_migrate()
+        # 保持单条常驻锚连接，防止 Windows NTFS 下短连接反复触发 WAL 文件重建/截断 fsync 抖动
+        self._anchor_conn = self.connect()
+
+    def close(self) -> None:
+        if self._anchor_conn is not None:
+            try:
+                self._anchor_conn.close()
+            except Exception:
+                pass
+            self._anchor_conn = None
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
@@ -161,12 +186,14 @@ class DBManager:
         with self.lock:
             conn = self.connect()
             try:
-                conn.executescript(SCHEMA_V1)
-                # 无损增量迁移检查（Stage 1 -> Stage 2）
-                cols = {r["name"] for r in conn.execute("PRAGMA table_info(pending_events)").fetchall()}
-                if "retry_count" not in cols:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.executescript(SCHEMA_V3)
+                pe_cols = {r["name"] for r in conn.execute("PRAGMA table_info(pending_events)").fetchall()}
+                if "retry_count" not in pe_cols:
                     conn.execute("ALTER TABLE pending_events ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
-                # 默认配置初始化（仅缺省时写入，不覆盖老库数据）
+                ti_cols = {r["name"] for r in conn.execute("PRAGMA table_info(task_items)").fetchall()}
+                if "pre_qty" not in ti_cols:
+                    conn.execute("ALTER TABLE task_items ADD COLUMN pre_qty REAL")
                 for k, v in (
                     ("runtime_config", {"broadcast_mode": "strict", "dry_run": False}),
                     ("allowed_write_barcodes", {"barcodes": [], "updated_at": None, "operator": None}),
@@ -180,7 +207,7 @@ class DBManager:
                         "VALUES (?, 1, 'never', NULL, '', '{}')",
                         (jid,),
                     )
-                conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('version', '2')")
+                conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('version', '3')")
                 conn.commit()
             finally:
                 conn.close()

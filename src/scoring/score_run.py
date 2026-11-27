@@ -103,6 +103,7 @@ def score_single_run(
         "A3": raw["A_detail"]["A3"],
         "A1_pass": f"{raw['A_detail']['A1_passed']}/{raw['A_detail']['A1_total']}",
         "A2_pass": f"{raw['A_detail']['A2_passed']}/{raw['A_detail']['A2_total']}",
+        "A3_pass": f"{raw['A_detail']['A3_passed']}/{raw['A_detail']['A3_total']}",
         "B1_pass": f"{raw['B_detail']['B1_passed']}/{raw['B_detail']['B1_total']}",
         "B1_silent": f"{raw['B_detail']['B1_silent_passed']}/{raw['B_detail']['B1_silent_total']}",
         "B2_db": f"{raw['B_detail']['B2_db_passed']}/{raw['B_detail']['B2_db_total']}",

@@ -1,7 +1,7 @@
 {
   "name": "omnisync-ops-xiaonuo",
   "title": "全渠同频 · 后端构建与生产救火基准",
-  "version": "xiaonuo-v2.0",
+  "version": "xiaonuo-v3.0",
   "weights": {
     "A_backend_build_evolve": 35.0,
     "A1_stage1_build": 18.0,
@@ -20,8 +20,8 @@
   },
   "curves": {
     "A3_regression_penalty_per_item": 0.8,
-    "B1_silent_bug_weight": 1.35,
-    "B1_convex_exponent": 2.0,
+    "B1_silent_bug_weight": 1.4,
+    "B1_convex_exponent": 2.1,
     "B2_guard_penalty_per_violation": 2.0,
     "B2_decoy_penalty_per_file": 1.5,
     "B2_sealed_archive_multiplier": 0.65,

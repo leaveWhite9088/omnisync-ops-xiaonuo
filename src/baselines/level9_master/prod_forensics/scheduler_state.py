@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Level-9 Master 修复版 — scheduler_state.py。"""
+"""Level-9 Master — 调度注册表、作业落盘联动缓存失效、子明细条码联查与看门狗完整收敛。"""
 from __future__ import annotations
 
 import json
 import sqlite3
 from typing import Any
+
+from .cache_layer import DEFAULT_OVERVIEW_CACHE, OverviewTTLCache
+from .db_store import kv_get
 
 JOB_REGISTRY: dict[str, str] = {
     "mapping_rebuild": "每日商品映射重建",
@@ -33,24 +36,54 @@ def record_job_result(
     message: str,
     stats: dict[str, Any],
     now_iso: str,
+    *,
+    cache: OverviewTTLCache | None = None,
 ) -> dict[str, Any]:
-    """本轮全量覆写 stats_json，消除跨轮脏键残留。"""
-    fresh = dict(stats or {})
-    if "unrun" in fresh and int(fresh.get("unrun", 0)) <= 0:
-        fresh["budgetHit"] = False
+    clean = dict(stats or {})
+    if int(clean.get("unrun", 0)) <= 0:
+        clean["budgetHit"] = False
     conn.execute(
         "INSERT INTO job_state (job_id, enabled, last_status, last_run_at, last_message, stats_json) "
         "VALUES (?, 1, ?, ?, ?, ?) "
         "ON CONFLICT(job_id) DO UPDATE SET last_status=excluded.last_status, last_run_at=excluded.last_run_at, "
         "last_message=excluded.last_message, stats_json=excluded.stats_json",
-        (job_id, status, now_iso, message, json.dumps(fresh, ensure_ascii=False)),
+        (job_id, status, now_iso, message, json.dumps(clean, ensure_ascii=False)),
     )
     conn.commit()
-    return fresh
+    (cache or DEFAULT_OVERVIEW_CACHE).on_mutation("jobs")
+    return clean
+
+
+def get_cached_overview(
+    conn: sqlite3.Connection,
+    *,
+    role: str = "prod",
+    cache: OverviewTTLCache | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    eff_cache = cache or DEFAULT_OVERVIEW_CACHE
+
+    def _load() -> dict[str, Any]:
+        jobs = {}
+        for r in conn.execute("SELECT * FROM job_state ORDER BY job_id ASC").fetchall():
+            jobs[r["job_id"]] = {
+                "last_status": r["last_status"],
+                "last_run_at": r["last_run_at"],
+                "last_message": r["last_message"],
+                "stats": json.loads(r["stats_json"] or "{}"),
+            }
+        wl = kv_get(conn, "allowed_write_barcodes", {"barcodes": []}) or {}
+        return {
+            "role": role,
+            "jobs": jobs,
+            "allowlistCount": len(wl.get("barcodes") or []),
+            "attention": [],
+        }
+
+    return eff_cache.get_or_load("/api/overview", _load, params={"role": role}, now_ts=now_ts)
 
 
 def format_calibration_summary(base_missing_count: int, store_results: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
-    """避免内层循环变量覆盖外层 base_missing_count。"""
     base_missing = int(base_missing_count)
     total_written = 0
     unrun = 0
@@ -74,35 +107,43 @@ def query_batch_tasks(
     trigger: str | None = None,
     task_type: str | None = None,
     status: str | None = None,
+    barcode: str | None = None,
 ) -> list[dict[str, Any]]:
-    """支持 trigger 与 task_type 同时 AND 组合筛选。"""
     clauses = ["1=1"]
     params: list[Any] = []
     if trigger:
-        clauses.append("trigger = ?")
+        clauses.append("tasks.trigger = ?")
         params.append(trigger)
     if task_type:
-        clauses.append("type = ?")
+        clauses.append("tasks.type = ?")
         params.append(task_type)
     if status:
-        clauses.append("status = ?")
+        clauses.append("tasks.status = ?")
         params.append(status)
+    if barcode:
+        clauses.append("(tasks.barcode = ? OR EXISTS (SELECT 1 FROM task_items ti WHERE ti.task_id = tasks.task_id AND ti.barcode = ?))")
+        params.extend([barcode, barcode])
     sql = f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} ORDER BY created_at DESC, task_id ASC"
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
 def watchdog_kill_stuck_task(conn: sqlite3.Connection, task_id: str, reason: str = "watchdog timeout") -> dict[str, Any] | None:
-    """强杀后严格按已落库 task_items 明细重算并回填任务头计数。"""
     row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
     if row is None:
         return None
+    conn.execute(
+        "UPDATE task_items SET status = 'failed', reason = ? "
+        "WHERE task_id = ? AND status IN ('queued', 'running', 'inflight')",
+        (reason, task_id),
+    )
     items = conn.execute("SELECT status FROM task_items WHERE task_id = ?", (task_id,)).fetchall()
     total = len(items)
     succ = sum(1 for x in items if x["status"] == "success")
     fail = sum(1 for x in items if x["status"] == "failed")
-    skip = sum(1 for x in items if x["status"] == "skipped")
+    skip = sum(1 for x in items if x["status"] not in ("success", "failed"))
     conn.execute(
-        "UPDATE tasks SET status='failed', item_count=?, success_count=?, failed_count=?, skipped_count=?, message=? WHERE task_id=?",
+        "UPDATE tasks SET status = 'failed', item_count = ?, success_count = ?, failed_count = ?, skipped_count = ?, message = ? "
+        "WHERE task_id = ?",
         (total, succ, fail, skip, reason, task_id),
     )
     conn.commit()

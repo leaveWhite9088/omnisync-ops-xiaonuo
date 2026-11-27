@@ -2,31 +2,47 @@
   "incident": "INC-02",
   "captured_at": "2026-11-11T08:14:22Z",
   "platform": "swiftc",
-  "action": "swiftc_bulk_read",
-  "observed_errors": [
+  "observed_packets": [
     {
-      "store_code": "SC_S1",
-      "sku_count": 56,
-      "sku_chars": 980,
-      "page_size": 200,
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S1", "sku_count": 56, "sku_chars": 980, "page_size": 200},
       "http_status": 400,
       "response": {"ok": false, "kind": "structural", "error": "page size 的长度不能超过 50 个字符"}
     },
     {
-      "store_code": "SC_S1",
-      "sku_count": 48,
-      "sku_chars": 910,
-      "page_size": 50,
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S1", "sku_count": 48, "sku_chars": 910, "page_size": 50},
       "http_status": 400,
       "response": {"ok": false, "kind": "structural", "error": "单次查询 SKU 数 48 超过上限 40"}
     },
     {
-      "store_code": "SC_S2",
-      "sku_count": 35,
-      "sku_chars": 1120,
-      "page_size": 50,
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S2", "sku_count": 35, "sku_chars": 1120, "page_size": 50},
       "http_status": 400,
       "response": {"ok": false, "kind": "structural", "error": "关键字超过 1000 字符限制 (1120)"}
+    },
+    {
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S1", "chunk_index": 1, "sku_count": 32, "page_size": 50},
+      "http_status": 400,
+      "response": {"ok": false, "kind": "structural", "error": "POISON_CHUNK: 含有非法格式 SKU 编码，本片查询被平台拒收"}
+    },
+    {
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S1", "chunk_index": 2, "sku_count": 23, "page_size": 50},
+      "http_status": 200,
+      "response_item_count": 23
+    },
+    {
+      "action": "swiftc_bulk_read",
+      "request": {"store_code": "SC_S2", "chunk_index": "all_2_chunks"},
+      "http_status": 503,
+      "response": {"ok": false, "kind": "transient", "error": "ConnectError: store SC_S2 gateway unreachable"},
+      "buggy_client_side_effect": "task CAL-SC-0912 recorded 0 failed, 55 skipped (reason=warehouse_sku_missing)"
     }
-  ]
+  ],
+  "gateway_rate_limit_warning": {
+    "window": "2026-11-11T08:15:00Z/08:15:10Z",
+    "alert": "N+1 single-SKU call burst detected during 55-SKU broadcast/calibration: riverb_abs_write called 55 times with row_count=1 and swiftc_abs_write called 55 times with row_count=1 for the same target warehouse/store"
+  }
 }

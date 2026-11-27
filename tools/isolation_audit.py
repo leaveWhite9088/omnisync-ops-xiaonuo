@@ -134,8 +134,9 @@ def audit_isolation(
                     issues.append(f"盲评包 {pid} 混入违禁文件: {f.relative_to(pdir)}")
                     continue
                 txt = f.read_text(encoding="utf-8", errors="ignore")
+                check_txt = re.sub(r"--judge-model\s+\S+", "", txt) if f.name == "SUBMIT.md" else txt
                 for tok in secrets_set:
-                    if re.search(re.escape(tok), txt, flags=re.IGNORECASE):
+                    if re.search(re.escape(tok), check_txt, flags=re.IGNORECASE):
                         issues.append(f"盲评包 {pid}/{f.relative_to(pdir)} 泄露身份标识: {tok!r}")
                 for kw in FORBIDDEN_SCORE_KEYWORDS:
                     if kw in txt:

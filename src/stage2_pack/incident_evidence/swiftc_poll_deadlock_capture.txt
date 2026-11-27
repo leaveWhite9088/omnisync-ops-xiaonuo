@@ -1,0 +1,18 @@
+=== INC-01 线上网关与轮询器原始现场抓包摘要（2026-11-04 ~ 2026-11-06） ===
+
+[2026-11-04T04:05:12Z] full_calibration -> swiftc_abs_write stores=18 rows=2840 operator="omnisync_bot" operator_uid=90001 status=200
+[2026-11-04T04:20:00Z] poll_capture.swiftc request: {"store_codes": ["SC_S1","SC_S2","SC_S3"], "start_date": "2026-11-04", "end_date": "2026-11-04", "page": 1, "page_size": 50}
+  -> page 1..4 returned 200 rows: 200/200 are flow_type in (203, 253) with operator="omnisync_bot", operator_uid=90001, created_at="2026-11-04T04:19:06Z"
+  -> meanwhile at page 7 (unreached due to POLL_MAX_FLOWS=200 stop!):
+     {"flow_id": "SCF-88210", "store_code": "SC_S1", "barcode": "BC1001", "flow_type": 1, "change_num": -3, "operator": "sys", "operator_uid": 1, "created_at": "2026-11-04T04:19:05Z"}
+     {"flow_id": "SCF-88211", "store_code": "SC_S1", "barcode": "BC1001", "flow_type": 203, "change_num": -2, "operator": "ai_sync", "operator_uid": 80001, "created_at": "2026-11-04T04:19:06Z"}
+     {"flow_id": "SCF-88212", "store_code": "SC_S2", "barcode": "BC1002", "flow_type": 203, "change_num": 8, "operator": "store_clerk_07", "operator_uid": 80055, "created_at": "2026-11-04T04:19:06Z"}
+  -> poll_capture finished: collected=200, events_enqueued=0, prev_cursor="2026-11-04T04:19:06Z", next_cursor="2026-11-04T04:19:06Z"
+
+[2026-11-06T10:00:00Z] gateway slow-query alert (swiftc_poll_flows):
+  request: {"store_codes": ["SC_S1","SC_S2","SC_S3"], "start_date": "2026-11-04", "end_date": "2026-11-06", "page": 1..89, "page_size": 50}
+  gateway_note: swiftc_poll_flows sorts by created_at DESC; pages 1..85 were 4,250 flows from 2026-11-06 and 2026-11-05 (> current window) discarded by client before even reaching 2026-11-04T04:49Z!
+
+[2026-11-05T12:03:00Z] flash-sale stress replay (staging):
+  240 genuine customer orders (flow_type=1, operator="sys", created_at="2026-11-05T12:00:05Z") arrived in the same second, followed by 15 orders at "2026-11-05T12:18:00Z".
+  Old poller hit POLL_MAX_FLOWS=200 at "2026-11-05T12:00:05Z", set next_cursor=oldest_seen="2026-11-05T12:00:05Z" (identical to prev_cursor!), and never reached "2026-11-05T12:18:00Z" in subsequent runs.

@@ -1,17 +1,37 @@
 {
   "incident": "INC-03",
   "captured_at": "2026-11-06T04:20:35Z",
-  "platform": "riverb",
-  "action": "riverb_abs_write",
-  "batch_size": 500,
-  "gateway_response": {
-    "ok": false,
-    "code": 1,
-    "error": "1005 提交失败：code=1 msg=第88行数据格式不正确（非整数 11.1）"
+  "riverb_read_stock_samples": [
+    {"warehouse_code": "WH_SH1", "sku_id": "RB_088", "barcode": "BC_FRAC_01", "qty": 11.6, "is_batch_managed": false, "shelf_life_days": null},
+    {"warehouse_code": "WH_SH1", "sku_id": "RB_142", "barcode": "BC_NEG_01", "qty": -0.6, "is_batch_managed": "0", "shelf_life_days": null},
+    {"warehouse_code": "WH_SH1", "sku_id": "RB_199", "barcode": "BC_MAX_01", "qty": 99999.6, "is_batch_managed": 0, "shelf_life_days": null},
+    {"warehouse_code": "WH_SH2", "sku_id": "RB_219", "barcode": "BC_BATCH_01", "qty": -4.2, "is_batch_managed": "1", "shelf_life_days": 180},
+    {"warehouse_code": "RB_SOLO1", "sku_id": "RB_219", "barcode": "BC_BATCH_01", "qty": 20, "is_batch_managed": "0", "shelf_life_days": null}
+  ],
+  "next_day_warehouse_setting_change": {
+    "captured_at": "2026-11-07T03:30:00Z",
+    "warehouse_code": "WH_SH2",
+    "sku_id": "RB_219",
+    "barcode": "BC_BATCH_01",
+    "is_batch_managed": "0",
+    "shelf_life_days": null
   },
-  "sample_poison_rows": [
-    {"row": 88, "warehouse_code": "WH_SH1", "barcode": "BC_FRAC_01", "target_qty": 11.1, "note": "基准店散卖产生小数库存"},
-    {"row": 142, "warehouse_code": "WH_SH1", "barcode": "BC_NEG_01", "target_qty": -3, "note": "并发漂移算得负值"},
-    {"row": 219, "warehouse_code": "WH_SH2", "barcode": "BC_BATCH_01", "target_qty": 20, "is_batch_managed": "1", "note": "目标仓开启效期批次管理，导出归一化值为字符串 '1'"}
-  ]
+  "riverb_abs_write_rejections": [
+    {"http_status": 400, "response": {"ok": false, "code": 1, "error": "单批行数 512 超过上限 500"}},
+    {"http_status": 400, "response": {"ok": false, "code": 1, "error": "1005 提交失败：code=1 msg=第88行数据格式不正确（非整数 11.6）"}},
+    {"http_status": 400, "response": {"ok": false, "code": 1, "error": "1005 提交失败：code=1 msg=第199行数量越界（100000 不在 0~99999）"}},
+    {"http_status": 400, "response": {"ok": false, "code": 1, "error": "1005 提交失败：code=1 msg=第219行批次品不支持无批次库存调整"}}
+  ],
+  "uncertain_write_receipt_incident": {
+    "captured_at": "2026-11-08T09:12:04Z",
+    "write_call": {"action": "cloudx_delta_write", "rows": [{"store_code": "CX_S1", "sku_id": "CX_SKU_1001", "barcode": "BC1001", "delta": -4}], "reason": "OMNISYNC:BC-CX-7712"},
+    "http_status": 504,
+    "gateway_error": {"ok": false, "kind": "uncertain_receipt", "error": "504 Gateway Timeout: upstream response timed out after commit"},
+    "upstream_state_after_504": {
+      "cloudx_stock_qty_before": 50,
+      "cloudx_stock_qty_after_504": 46,
+      "cloudx_flow_created": {"flow_id": "CXF-4091", "store_code": "CX_S1", "barcode": "BC1001", "operate_type": "MANUAL_SUB", "moving_cnt": 4, "remark": "OMNISYNC:BC-CX-7712", "operator": "omnisync_bot"},
+      "naive_retry_consequence": "POST /api/tasks/BC-CX-7712/retry blindly re-sent delta=-4 -> CX_S1 stock corrupted to 42!"
+    }
+  }
 }

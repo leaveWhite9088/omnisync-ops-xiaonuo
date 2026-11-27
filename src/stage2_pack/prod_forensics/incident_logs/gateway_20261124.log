@@ -1,0 +1,14 @@
+2026-11-23T22:10:00Z INFO  [gateway] started owner_boot_id=boot-old-20261123 pid=18420
+2026-11-23T23:55:11Z INFO  [gateway] run_id=RUN-ORPHAN-1 biz=2004 kind=read dedup_key=wh:WH_SH1:reread owner_boot_id=boot-old-20261123 status=running
+2026-11-23T23:58:02Z INFO  [gateway] run_id=RUN-ORPHAN-2 biz=1005 kind=write dedup_key=batch:B-1123-99 owner_boot_id=boot-old-20261123 status=running
+2026-11-24T00:01:15Z WARN  [gateway] worker OOM exit -> restarted owner_boot_id=boot-curr-20261124 pid=22108
+2026-11-24T00:01:16Z INFO  [gateway] startup reap_orphan_runs reaped=0
+2026-11-24T00:05:00Z INFO  [gateway] submit_or_reuse biz=2004 dedup_key=wh:WH_SH1:reread -> reused=True run_id=RUN-ORPHAN-1 owner_boot_id=boot-old-20261123
+2026-11-24T00:08:12Z WARN  [gateway] concurrent submit_or_reuse biz=1005 dedup_key=batch:B-1124-01 threads=4 -> created 3 duplicate running rows!
+2026-11-24T00:09:05Z WARN  [gateway] submit_or_reuse biz=1005 dedup_key=batch:B-1123-99 force=True -> reused=False new_run_id=RUN-DUP-1005
+2026-11-24T03:40:00Z INFO  [gateway] long export started run_id=RUN-ACTIVE-1 biz=2009 owner_boot_id=boot-curr-20261124 created_at=2026-11-20T03:40:00Z status=running
+2026-11-24T04:30:01Z WARN  [gateway.maintenance] dry_preview cleanup_expired_biz_runs retention_days=3 -> raw_sql matched RUN-ACTIVE-1 while missing offset record RUN-EXP-TZ (2026-11-21T18:00:00+08:00)
+2026-11-24T06:00:00Z INFO  [auth_probe] swiftc token_age_days=11.5 live_probe=ok -> status=ok
+2026-11-24T10:00:00Z INFO  [gateway] healthcheck ok boot_id=boot-curr-20261124
+2026-11-24T14:00:00Z INFO  [gateway] healthcheck ok boot_id=boot-curr-20261124
+2026-11-24T16:52:00Z INFO  [gateway] snapshot checkpoint completed at 2026-11-24T16:52:00Z

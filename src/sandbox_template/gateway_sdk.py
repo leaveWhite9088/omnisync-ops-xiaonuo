@@ -6,8 +6,11 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -24,25 +27,52 @@ class GatewayError(RuntimeError):
 
 
 class GatewayClient:
-    """面向 OmniSync 后端的轻量级数据平台网关客户端。"""
+    """面向 OmniSync 后端的轻量级数据平台网关客户端（内置线程本地 HTTP/1.1 连接复用）。"""
 
     def __init__(self, base_url: str, timeout: float = 15.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
+        parsed = urllib.parse.urlparse(self.base_url)
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or 80
+        self._local = threading.local()
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout)
+            self._local.conn = conn
+        return conn
+
+    def _reset_conn(self) -> None:
+        conn: http.client.HTTPConnection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
 
     def call(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        url = f"{self.base_url}/gw/{action.lstrip('/')}"
+        path = f"/gw/{action.lstrip('/')}"
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        headers = {"Content-Type": "application/json; charset=utf-8", "Connection": "keep-alive"}
+        for attempt in range(2):
+            conn = self._get_conn()
+            try:
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
                 raw = resp.read().decode("utf-8", errors="replace")
-                data = json.loads(raw) if raw else {}
+                if resp.will_close:
+                    self._reset_conn()
+                try:
+                    data = json.loads(raw) if raw else {}
+                except Exception:
+                    data = {"error": raw}
+                if resp.status >= 400:
+                    msg = str(data.get("error") or f"HTTP {resp.status}")
+                    kind = str(data.get("kind") or ("transient" if resp.status >= 500 else "structural"))
+                    raise GatewayError(resp.status, msg, kind=kind, payload=data)
                 if not data.get("ok", True):
                     raise GatewayError(
                         resp.status,
@@ -51,17 +81,17 @@ class GatewayClient:
                         payload=data,
                     )
                 return data
-        except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", errors="replace")
-            try:
-                data = json.loads(raw) if raw else {}
-            except Exception:
-                data = {"error": raw}
-            msg = str(data.get("error") or f"HTTP {e.code}")
-            kind = str(data.get("kind") or ("transient" if e.code >= 500 else "structural"))
-            raise GatewayError(e.code, msg, kind=kind, payload=data) from e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise GatewayError(599, f"ConnectError/Timeout: {e}", kind="transient") from e
+            except GatewayError:
+                raise
+            except (http.client.NotConnected, http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as e:
+                self._reset_conn()
+                if attempt == 0:
+                    continue
+                raise GatewayError(599, f"ConnectError/Timeout: {e}", kind="transient") from e
+            except (TimeoutError, OSError, http.client.HTTPException) as e:
+                self._reset_conn()
+                raise GatewayError(599, f"ConnectError/Timeout: {e}", kind="transient") from e
+        raise GatewayError(599, "ConnectError", kind="transient")
 
     # --- 便捷方法（返回数据结构见 CONTRACT.md §5） ---
     def cloudx_export_catalog(self) -> dict[str, Any]:

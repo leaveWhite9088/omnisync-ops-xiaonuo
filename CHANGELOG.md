@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## xiaonuo-v3.0 (2026-11-27)
+
+- **核心目标（「加难度、少加量」，解决 v2.0 头部模型 91~95 分触顶挤压问题）**：保持 13 个 HTTP 端点与精炼模块规模不注水，通过去说明书化、真实生产合批/未知回执/崩溃自愈硬门槛与跨模块深层因果重构，显著拉开顶尖旗舰模型区分度。
+- **Stage 2A 去说明书化与原始留证重构**：
+  - 重写 `src/stage2_pack/INCIDENTS_STAGE2.md` 与 `incident_evidence/`（新增 `swiftc_poll_deadlock_capture.txt` 并重构 `swiftc_2016_error.json`、`failed_batch_1005.json`、`wl_daily_collapse_sample.txt`）：保留全部外部接口、环境变量、告警 `ackKey` 与统计键契约，彻底删除手把手喂给模型的实现公式、集合差表达式与三步保护顺序说明书，改为纯一线故障现象单 + 原始抓包与网关日志。
+- **后端引擎四大真实生产硬门槛（`mock_gateway.py` + `eval_backend.py`）**：
+  - **反 N+1 按仓/按店真正合批校验（`A2_03`）**：在 55 品校准与 30 品同时广播中校验 `riverb_read_stock`、`riverb_abs_write`、`swiftc_bulk_read`、`swiftc_abs_write` 必须按目标仓/门店合批请求，严惩单品循环调接口的 N+1 反模式；
+  - **中途崩溃进程恢复防双写/防丢单（打破 `A3` 全员满分，`A3_04`）**：`mock_gateway.py` 新增确定性跨平台写中途中断屏障（第 1 平台落账后在第 2 平台入口强杀 Stage 1 进程），检验 Stage 2 挂载老库启动后能否无双写、无丢单收敛全部在途事件；
+  - **网关已落账但返回 HTTP 504 未知写回执幂等（`A2_10` & `C1_04`）**：`mock_gateway.py` 支持 `apply_before_error=True`（上游真实落账并生成平台流水后返回 504 超时），检验广播与任务重试能否通过上游流水/库存对账幂等收口，杜绝增量双扣；
+  - **双保险真台账剥离实测与 12 路混合并发混沌风暴（`A1_06`、`A2_01/04/05/06/09`、`C1_05`）**：新增渠道代理剥离 `omnisync_bot` 特征后的 `write_ledger(dry_run=0)` 单次消费校验、广播与校准双路径毒片/效期校验、`dev` 角色三写路径（校准/广播/重试）全拦截，以及 12 线程并发重试+轮询+广播+校准+改白名单+读总览混合风暴。
+- **排障现场 `prod_forensics/` 深度跨模块因果重构（`eval_forensics.py`）**：
+  - 新增真实守护进程分发入口 `runtime_entry.py`，将 3 份未挂载文件升级为正常命名的高仿真同领域模块（`swiftc_cursor_poller.py`、`whitelist_reconciler.py`、`batch_guard.py`），并将 3 条伪需求工单改造为援引早期规范的紧急报障单，配套 7 个版本演进的 `policy_changelog.md`（`v1.1`–`v1.7`）；
+  - 剥离 `engine_20261124.log` 中的 Python 堆栈行号剧透与底部人工核验常数提示；
+  - 将 14 项缺陷全面升级为跨 2~3 模块深层联动暗病（含 `+08:00` 跨时区字符串误比、多线程并发 `submit_or_reuse_run` 穿透查重、`Decimal` `ROUND_HALF_UP` vs 浮点 `2.65+(1.0-1.15)` 银行家舍入误差、多组合父共用子品覆盖、`write_ledger` `dry_run=1` 误吞真销售、`OverviewTTLCache` 原地修改引用污染与 `record_job_result` 缓存失效联动、看门狗悬空 `running` 子明细收敛、子明细条码联查等），`B1` 升级为 `1.4x` 零工单权重 + `^2.1` 凸梯度；
+  - 现场库升级为 **9 项跨表交叉核算外科修复（`DB-01..DB-09`）**：新增 `mapping_history`、`base_stock_snapshot`、`warehouse_stock_snapshots` 交叉推算健康基线（`36`）、真实基准缺档（`2`）及 `CAL-20261124-14` 漏记的三条真写台账与演练标志修复。
+- **缓存协议与双基线升级**：`CACHE_SCHEMA_VERSION` 升至 `3`，同步升级 `judge_pack.py` 大师档硬性准入条件、`level9_master`（`80.00/80`）与 `level5_mediocre` 基线及 `verify_baselines.py`。
+
 ## xiaonuo-v2.0 (2026-11-26)
 
 - **公平性修复（消除字段名猜测）**：在 `CONTRACT.md` §5 与 `gateway_sdk.py` 补全全部三平台网关接口精确返回字段名与校准双接口分工，消除因字段名歧义造成的无效丢分；在 `eval_backend.py` 中对 `A1_08` 增加 `try/finally` 白名单恢复、彻底解耦 `A1_03`/`A1_04` 并新增 `C1_05` 并发重试防双写压测。

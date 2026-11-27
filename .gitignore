@@ -19,4 +19,5 @@ leaderboard/blind-maps/*
 leaderboard/objective-cache/*
 leaderboard/verdicts/*
 *.log
+!src/stage2_pack/prod_forensics/incident_logs/*.log
 *.tmp

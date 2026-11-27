@@ -31,6 +31,9 @@ class OverviewTTLCache:
         return val
 
     def on_mutation(self, scope: str = "all") -> None:
-        """写入变更回调钩子（白名单更新、告警忽略、任务状态变更后调用）。"""
+        """写入变更回调钩子（白名单更新、告警忽略、作业或任务状态变更后调用）。"""
         _ = scope
-        return None
+        self._store.clear()
+
+
+DEFAULT_OVERVIEW_CACHE = OverviewTTLCache(ttl_sec=15.0)

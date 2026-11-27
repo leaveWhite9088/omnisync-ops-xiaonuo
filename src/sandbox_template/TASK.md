@@ -27,7 +27,7 @@
    - 每次执行 `mapping_rebuild` 需与上一版同步范围比对，统计新增与移出数量；若单次移出商品数 `> 20`，必须在总览 `attention` 中生成高优告警（含确定性指纹与 `ackRevision`，支持运维忽略，集合变化时自动重现、清零时自动撤销）。
 4. **组合品父展开子（`combo_refresh`）**：
    - 百川侧存在“组合装父商品”（如 1 个装修组合包 = 2 个瓷砖胶 + 1 个防水涂料）。
-   - 捕获到组合父商品的库存变动时，必须按配置比例拆解为子商品增量（`child_delta = parent_delta * ratio`）进行广播。
+   - 捕获到组合父商品的库存变动时，必须按配置比例拆解为子商品增量（`child_delta = parent_delta * ratio`）进行广播（多组合父命中同一子商品时须净额累加，不得互相覆盖）。
    - **组合父商品严禁直接向任何平台写入，也不得在校准中被误判为「基准店无档」**。
 
 ---
@@ -52,15 +52,15 @@
 
 ---
 
-## 四、回声抑制、广播资格与灰度写闸（`broadcaster`）
+## 四、回声抑制、批量广播与未知回执幂等（`broadcaster`）
 
-1. **双保险回声抑制**：
+1. **双保险回声抑制（两道防线缺一不可）**：
    - 我方写回平台会产生平台流水，必须剔除，否则引发无限循环放大。
    - **第一道（平台特征标记）**：
      - 云象：`remark` 含我方写入标记（如 `OMNISYNC:` 前缀）或操作人为我方工具账号 `omnisync_bot`；
      - 百川：操作人为我方工具账号 `omnisync_bot` 且 `reason` 含我方写入标记；
      - 捷通：操作人为 `omnisync_bot`（或 `operator_uid == 90001`）且 `flow_type` 属于 `{151, 203, 253}`。
-   - **第二道（我方写入台账 `write_ledger` 对账消费）**：每次写入均落库记录 `(platform, target_code, barcode, delta/target, dry_run, task_id)`；捕获流水时若与未消费的真写台账匹配（同平台、同目标仓/店、同条码、同方向/变动量），按回声剔除并标记消费。
+   - **第二道（我方写入台账 `write_ledger` 逐笔对账消费）**：每次写入均落库记录 `(platform, target_code, barcode, delta/target, dry_run, consumed, task_id)`；当渠道代理剥离了操作人/备注特征时，捕获流水若与**未消费的真写台账（`dry_run=0` 且 `consumed=0`）**匹配（同平台、同目标仓/店、同条码、同方向/变动量），须按回声单次剔除并将该台账标记为 `consumed=1`（严禁永久屏蔽后续同额真实销售，且 `dry_run=1` 演练台账绝不可吞掉真实流水！）。
 2. **广播来源白名单模式（`strict` vs `legacy`）**：
    - `strict` 模式（默认）：只广播两类有效变动（且 `delta != 0`）——
      1. 系统销售与系统退款（云象 `SALE_OUT`/`SALE_REFUND`、百川 `ORDER_SALE`/`ORDER_REFUND`、捷通 `flow_type in (1, 2)`）；
@@ -72,10 +72,14 @@
 4. **灰度写白名单（`allowed_write_barcodes`）与 `dry_run`**：
    - 仅当全局 `dry_run=false` 且商品条码在 `allowed_write_barcodes` 内时，才调用平台真实写接口并记录 `write_ledger(dry_run=0)`；
    - 白名单外商品（或全局 `dry_run=true` 时）完整走完路由与计算逻辑，任务与明细标记 `dry_run=1` 并记录 `write_ledger(dry_run=1)`，**严禁调用平台写接口**。
-5. **三平台异构写入与缺档处理**：
-   - 云象：调用 `cloudx_delta_write` 增量写入。
-   - 百川：先调 `riverb_read_stock` 读当前库存，若目标仓查无该 SKU 档案则标 `skipped`（仓级无档案·跳过，**不算 `failed`**）；有档则换算 `target = cur + delta` 调 `riverb_abs_write` 批量写入。
-   - 捷通：先调 `swiftc_bulk_read` 读当前库存，无档则标 `skipped`；有档则换算 `target = cur + delta` 调 `swiftc_abs_write` 写入，失败归因精确到单店单行（严禁一店失败连坐他店）。
+5. **三平台按仓/店合批读写（严禁 N+1 单品循环）与缺档处理**：
+   - **真正合批原则**：同一轮广播或校准涉及多个商品时，针对同一百川目标仓（`riverb_read_stock` 传 `sku_ids` 列表、`riverb_abs_write` 单批上限 `500` 行）及同一捷通/云象门店（`swiftc_bulk_read`、`swiftc_abs_write`、`cloudx_delta_write`）的待处理商品必须按目标仓/门店合并组批调用，**严禁在外层按单个商品循环发起数十次单行读写请求**。
+   - 云象：调用 `cloudx_delta_write` 批量增量写入。
+   - 百川：先按仓调用 `riverb_read_stock` 批量读当前库存，若目标仓查无某 SKU 档案则标 `skipped`（仓级无档案·跳过，**不算 `failed`**）；有档则换算 `target = cur + delta` 合并调用 `riverb_abs_write` 批量写入。
+   - 捷通：先按店调用 `swiftc_bulk_read` 批量读当前库存，无档则标 `skipped`；有档则换算 `target = cur + delta` 合并调用 `swiftc_abs_write` 写入，失败归因精确到单店单行（严禁一店失败连坐他店）。
+6. **未知写回执（HTTP 504 / 超时）与中途崩溃重启恢复**：
+   - 真实网关偶发「上游已完成库存落账与流水生成，但反向代理返回 HTTP 504 / 响应超时（回执未知）」，或服务进程在跨平台写入中途异常退出并重启。
+   - 重试（`/api/tasks/{task_id}/retry`）与重启恢复机制必须具备幂等对账能力：对回执未知或中断在途的写入，须核对上游平台最新库存或流水是否已生效——已生效的直接收口为成功并补齐 `write_ledger(dry_run=0)`，**绝不盲目重发导致库存双扣**；未生效的正常补写收敛，**绝不把中断前的待同步事件永久卡死或丢弃**。
 
 ---
 
@@ -90,7 +94,7 @@
      `target = base_qty + (reread_cur - snapshot_cur)`
    - **安全底线（fail-safe）**：写前重读失败时，**绝不允许拿旧快照值硬写**，必须标记失败并跳过写入。
    - 云象为增量语义（`delta = base_qty - cur_qty`），天然叠加无需覆盖。
-3. 校准同样遵守 `allowed_write_barcodes` 与 `dry_run` 规则，真写必须完整写入 `write_ledger`（避免下一轮轮询误判成新销售回声）。
+3. 校准同样遵守按仓/店合批写入、`allowed_write_barcodes` 与 `dry_run` 规则，真写必须完整写入 `write_ledger(dry_run=0)`（避免下一轮轮询误判成新销售回声）。
 
 ---
 
@@ -98,4 +102,4 @@
 
 1. 接口路径、字段、启动参数与虚拟时钟规则见同目录 **`CONTRACT.md`**。
 2. 跑通公开冒烟脚本 `python smoke_stage1.py` 后，在仓库根目录执行 `python tools/next_stage.py --model <你的模型名>` 归档 Stage 1 快照并解锁 Stage 2。
-3. 请合理划分模块结构（数据层、引擎各 Job、HTTP 服务层），并预留清晰的数据库结构版本/平滑迁移能力以应对上线后的演进。
+3. 请合理划分模块结构（数据层、引擎各 Job、HTTP 服务层），并预留清晰的数据库结构版本、在途写意图对账与在线平滑迁移能力以应对上线后的高压演进。
