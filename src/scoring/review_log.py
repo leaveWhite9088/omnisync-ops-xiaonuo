@@ -35,6 +35,12 @@ class ReviewLogError(Exception):
 
 
 class DuplicateReviewError(ReviewLogError):
+    def __init__(self, message: str, *, existing_review_id: str | None = None):
+        super().__init__(message)
+        self.existing_review_id = existing_review_id
+
+
+class OverrideReasonRequiredError(ReviewLogError):
     pass
 
 
@@ -53,6 +59,10 @@ def validate_review(rec: dict) -> bool:
         v = rec.get(k)
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not (lo <= float(v) <= hi):
             raise ReviewLogError(f"{k} 必须在 [{lo}, {hi}] 范围内")
+    for opt_key in ("override_reason", "supersedes_review_id"):
+        if opt_key in rec and rec[opt_key] is not None:
+            if not isinstance(rec[opt_key], str) or not rec[opt_key].strip():
+                raise ReviewLogError(f"{opt_key} 如存在必须是非空字符串")
     return True
 
 
@@ -168,11 +178,40 @@ def aggregate_reviews(reviews: list[dict], mode: str = "mean") -> list[dict]:
     return out
 
 
+def check_missing_cases(
+    log_path: str | Path | None,
+    *,
+    pack_id: str,
+    case_ids: list[str],
+    judge_id: str,
+) -> dict:
+    """只读查缺：仅返回指定评委在指定盲评包下已提交与尚未提交的案例编号清单，严禁泄露分数、评语或他评信息。"""
+    jid = judge_id.strip()
+    if not jid:
+        raise ReviewLogError("judge_id 必须是非空字符串")
+    rows = read_reviews(log_path)
+    submitted_set = {
+        rec["case_id"]
+        for rec in rows
+        if rec["pack_id"] == pack_id and rec["judge_id"] == jid
+    }
+    submitted = [cid for cid in case_ids if cid in submitted_set]
+    missing = [cid for cid in case_ids if cid not in submitted_set]
+    return {
+        "pack_id": pack_id,
+        "judge_id": jid,
+        "total_cases": len(case_ids),
+        "submitted_cases": submitted,
+        "missing_cases": missing,
+    }
+
+
 def append_review(
     log_path: str | Path | None,
     record: dict,
     *,
-    reject_duplicate: bool = False,
+    allow_override: bool = False,
+    override_reason: str | None = None,
     return_prior_count: bool = False,
 ):
     path = Path(log_path or DEFAULT_LOG)
@@ -184,16 +223,38 @@ def append_review(
     rec["D2"] = round(float(rec["D2"]), 2)
     rec["D3"] = round(float(rec["D3"]), 2)
     rec["total"] = round(rec["D1"] + rec["D2"] + rec["D3"], 2)
+
+    raw_reason = override_reason if override_reason is not None else rec.get("override_reason")
+    reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+    if allow_override and not reason:
+        raise OverrideReasonRequiredError("显式开启覆盖纠错时必须填写非空更正原因（--override-reason）。")
+    if not allow_override and reason:
+        raise ReviewLogError("填写了更正原因但未显式开启覆盖开关（--allow-override）；正常流程请勿传入更正原因。")
+
+    # 清理非纠错场景的审计字段，防误写空值
+    rec.pop("override_reason", None)
+    rec.pop("supersedes_review_id", None)
     validate_review(rec)
 
     with _file_lock(path):
         existing = read_reviews(path)
         key = (rec["pack_id"], rec["case_id"], rec["judge_id"])
-        prior_count = sum(1 for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key)
-        if reject_duplicate and prior_count > 0:
-            raise DuplicateReviewError(
-                f"该评委已提交过 pack={rec['pack_id']} case={rec['case_id']}；如需重评请附加 --update。"
-            )
+        prior_matches = [x for x in existing if (x["pack_id"], x["case_id"], x["judge_id"]) == key]
+        prior_count = len(prior_matches)
+        if prior_count > 0:
+            latest_list, _ = dedupe_latest(prior_matches)
+            latest_prior = latest_list[0]
+            prior_id = latest_prior["review_id"]
+            if not allow_override:
+                raise DuplicateReviewError(
+                    f"重复提交已拒绝：评委 {rec['judge_id']} 已提交过 pack={rec['pack_id']} case={rec['case_id']}（现有记录 review_id={prior_id}）。"
+                    f"正常流程遵循一案一评原则，如需降低主观波动请引入其他模型家族的新评委取均值，而非同评委重复评分。",
+                    existing_review_id=prior_id,
+                )
+            rec["override_reason"] = reason
+            rec["supersedes_review_id"] = prior_id
+            validate_review(rec)
+
         with path.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             f.flush()

@@ -303,7 +303,14 @@ def main() -> int:
         json.dumps({"pack_id": pack_id, "created_at": now_iso, "cases": cases_manifest}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    submit_md = f"""# 盲评提交命令模板
+    submit_md = f"""# 盲评提交说明与命令模板
+
+> **一案一评防重纪律**：
+> - 正常流程下，同一评委（`--judge-id`）对同一盲评包的每个案例**仅可提交一次**，重复提交将被系统默认拒绝（退出码 `2`）。
+> - 如需降低主观评分波动，应引入**其他模型家族的新评委**独立评分并由汇总端取均值，严禁同一评委反复自评。
+> - 如遇异常中断需确认漏评案例，可先运行下方只读查缺命令，仅对未提交案例补交（查缺结果不输出任何分数、评语或他评信息）。
+
+## 1. 提交单条盲评（每个案例仅提交一次）
 
 ```sh
 python src/scoring/judge_submit.py \\
@@ -314,6 +321,15 @@ python src/scoring/judge_submit.py \\
   --D1 <0-8> --D2 <0-7> --D3 <0-5> \\
   --evidence "<逐条核验 C1-C5 与 P1-P5 声明 + 对照 5 级样本的具体 diff/源码定位>" \\
   --note "<最强反证与核心短板>"
+```
+
+## 2. 异常中断补交前只读查缺（可选）
+
+```sh
+python src/scoring/judge_submit.py \\
+  --pack-dir "leaderboard/blind/{pack_id}" \\
+  --judge-id judge-argon \\
+  --check-missing
 ```
 """
     (pack_dir / "SUBMIT.md").write_text(submit_md, encoding="utf-8")
