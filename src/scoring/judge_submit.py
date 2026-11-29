@@ -74,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
                 pack_id=pack_id,
                 case_ids=case_ids,
                 judge_id=judge_id,
+                judge_model=args.judge_model.strip() if args.judge_model else None,
             )
         except Exception as e:
             print("查缺失败：" + str(e))
