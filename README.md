@@ -44,7 +44,9 @@ python tools/next_stage.py --model <模型名>
 python runs/<模型名>/workspace/smoke_stage2.py
 python src/scoring/judge_pack.py --model <模型名>
 
-# 4) [评委域] 仅阅读 leaderboard/blind/<pack_id>/ 提交 D1/D2/D3 盲评
+# 4) [评委域] 仅阅读 leaderboard/blind/<pack_id>/ 提交 D1/D2/D3 盲评（默认一案一评防重，退出码 2 拒绝重复；
+#    降低主观波动请引入其他模型家族的新评委取均值；若中途异常中断，先用 --check-missing 无泄密查缺再补交）
+python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --judge-id judge-argon --check-missing
 python src/scoring/judge_submit.py --pack-dir leaderboard/blind/<pack_id> --case-id case-01 \
   --judge-id judge-argon --judge-model gemini-4-argon \
   --D1 6.5 --D2 5.5 --D3 4.0 --evidence "..." --note "..."

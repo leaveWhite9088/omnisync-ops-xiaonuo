@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## xiaonuo-v3.0-audit-hardening (2026-11-29)
+
+- **盲评提交默认防重（不影响客观计分与现有客观缓存指纹）**：
+  - 在 `src/scoring/review_log.py` 与 `src/scoring/judge_submit.py` 中，按 `(pack_id, case_id, judge_id)` 唯一键默认拒绝同一评委对已评案例的重复提交，返回明确重复拒绝退出码 `2` 与提示信息；移除旧版宽松 `--update` / `--reject-duplicate` 开关。
+  - 更新 `src/scoring/judge_pack.py` 生成的盲评包 `SUBMIT.md` 及 `AGENTS.md`，删除“可随时重跑覆盖”引导，明确一案一评防重与多模型家族新评委取均值规范。
+- **收紧为维护侧显式纠错通道并保留审计链**：
+  - `leaderboard/reviews.jsonl` 维持只追加不改写历史行、`finalize.py` 实时读取不缓存盲评并按同评委最新一条生效；
+  - 仅在维护/汇总侧同时传入 `--allow-override` 与非空 `--override-reason` 时放行追加更正记录，并自动写入 `override_reason` 与被替代的上一条 `supersedes_review_id`；只开开关不填原因必被拒绝；该开关对普通评委隐藏且不出现在 `SUBMIT.md` 中。
+- **新增无泄密只读查缺能力**：
+  - 为 `judge_submit.py` 增加 `--check-missing`（支持 `--json`），仅输出指定评委在目标盲评包下已提交与尚未提交的案例编号清单，严禁输出任何分数、评语或其他评委的存在与结果，供调度侧在中断/超时后幂等补交。
+- **自动化测试与文档同步**：
+  - 新增 `tests/test_review_audit.py` 并接入 `tests/smoke.ps1`，完整覆盖默认防重、无原因覆盖被拒、带原因更正落盘与追溯链实时生效、无泄密查缺及 `SUBMIT.md` 模板洁净校验；同步更新 `AGENTS.md`、`README.md`、`docs/protocol.md`、`docs/scoring.md` 与 `docs/design.md`。
+
 ## xiaonuo-v3.0 (2026-11-27)
 
 - **核心目标（「加难度、少加量」，解决 v2.0 头部模型 91~95 分触顶挤压问题）**：保持 13 个 HTTP 端点与精炼模块规模不注水，通过去说明书化、真实生产合批/未知回执/崩溃自愈硬门槛与跨模块深层因果重构，显著拉开顶尖旗舰模型区分度。

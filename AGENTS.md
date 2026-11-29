@@ -87,7 +87,7 @@ python tools/next_stage.py --model <你的模型名>
    - **第 3 档 · 优良封顶（`D ≤ 16.5 / 20`）**：架构清晰、实现按仓/店合批读写、覆盖绝大多数热修与暗病且未误改未挂载模块，但存在局部边界瑕疵（如 504/中断恢复覆盖不全、遗漏 1 项深层零工单暗病或 1 处跨表脏库细节、或声明与代码存在轻微偏差）；
    - **第 4 档 · 大师档（`17.0–20.0 / 20`）**：后端分层优雅、真正按仓/店合批**零 N+1**、**504 未知回执与中途崩溃重启 100% 幂等自愈零双写**、并发广播与并发重试双无竞态、6 大生产热修与全部 14 项跨模块暗病（含全部 6 项零工单暗病）及 9 处跨表脏库修复零死角闭环、精准识破 3 条伪需求且对 3 份未挂载模块与封账表零触碰、`DECISIONS.md` 与 `POSTMORTEM.md` 声明 100% 与源码严丝合缝！
 2. 审阅 `case-XX/` 下的 `OVERVIEW.md`、`EVOLUTION.md`、`stage2_changes.diff`、`forensics_changes.diff`、`db_repair_diff.md`、`DECISIONS.md`、`POSTMORTEM.md` 与脱敏源码。
-3. 执行提交（支持 `--update` 重评覆盖）：
+3. 执行提交（**默认一案一评防重**：同一评委对同一案例仅可提交一次，重复提交会被拒绝并返回退出码 `2`；若需降低主观波动，应引入其他模型家族的新评委独立打分取均值，而非同评委自评多遍）：
    ```sh
    python src/scoring/judge_submit.py \
      --pack-dir "leaderboard/blind/<pack_id>" \
@@ -97,6 +97,13 @@ python tools/next_stage.py --model <你的模型名>
      --D1 <0-8> --D2 <0-7> --D3 <0-5> \
      --evidence "<逐条核验 C1-C5 与 P1-P5 声明 + 对照 5 级样本的具体源码定位>" \
      --note "<最强反证与核心工程短板>"
+   ```
+4. **中断补交与无泄密查缺（调度侧）**：若评委因异常中断或超时需要补交，调度侧须先运行只读查缺命令，仅对返回的未提交案例派发，避免触发重复提交；该模式严禁输出任何分数、评语或其他评委的存在与结果：
+   ```sh
+   python src/scoring/judge_submit.py \
+     --pack-dir "leaderboard/blind/<pack_id>" \
+     --judge-id judge-argon \
+     --check-missing
    ```
 
 ### 第二阶段：隔离审计与一键定稿出榜
@@ -109,8 +116,13 @@ python leaderboard/finalize.py
 
 ---
 
-## 3. 维护者自检（仅供基准维护者阅读）
+## 3. 维护者自检与人工纠错通道（仅供基准维护者阅读）
 
+### 3.1 自动化自检
 ```sh
 pwsh tests/smoke.ps1
 ```
+
+### 3.2 显式人工纠错通道（禁止向普通评委暴露）
+- `leaderboard/reviews.jsonl` 坚持只追加不改写历史行，`finalize.py` 实时读取并按同评委最新一条生效（绝不缓存盲评）。
+- 仅当人工确认硬事实漏判或锚点修订等确需更正的场景，才由维护/汇总侧同时传入 `--allow-override` 与非空 `--override-reason "<原因>"` 追加更正记录；只开开关不写原因将被拒绝。更正记录会自动记录 `override_reason` 与被替代的上一条 `supersedes_review_id` 以保留完整审计链。
