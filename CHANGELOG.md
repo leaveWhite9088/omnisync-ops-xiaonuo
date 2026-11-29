@@ -2,6 +2,9 @@
 
 ## xiaonuo-v3.0-audit-hardening (2026-11-29)
 
+- **宽容评委身份归一化与防换名重评**：
+  - 在 `src/scoring/review_log.py` 新增 `normalize_judge_key`、`is_human_judge_model` 与 `judge_identity_keys`，将评委标识转小写、剥离角色前后缀（`judge`/`reviewer`/`blind`/`评委`/`评审` 等）与 8 位日期戳、去分隔符后按“字母骨架 + 排序后版本号/数字段”生成指纹（保留 `5.3` vs `3.5` 等点分版本区分）；
+  - 在 `append_review`、`check_missing_cases` 与 `dedupe_latest` 中同步比对归一化评委标识与非人工评委的归一化模型名，命中任一即视为同一评委（人工评委 `human` 仅按评委标识隔离），并在 `tests/test_review_audit.py` 补充完整正反例单元测试。
 - **盲评提交默认防重（不影响客观计分与现有客观缓存指纹）**：
   - 在 `src/scoring/review_log.py` 与 `src/scoring/judge_submit.py` 中，按 `(pack_id, case_id, judge_id)` 唯一键默认拒绝同一评委对已评案例的重复提交，返回明确重复拒绝退出码 `2` 与提示信息；移除旧版宽松 `--update` / `--reject-duplicate` 开关。
   - 更新 `src/scoring/judge_pack.py` 生成的盲评包 `SUBMIT.md` 及 `AGENTS.md`，删除“可随时重跑覆盖”引导，明确一案一评防重与多模型家族新评委取均值规范。

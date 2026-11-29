@@ -325,6 +325,198 @@ class TestReviewAuditMechanism(unittest.TestCase):
         self.assertNotIn("--override-reason", r_help.stdout)
         self.assertIn("--check-missing", r_help.stdout)
 
+    def test_06_judge_identity_normalization_positive_and_negative(self) -> None:
+        # 正例：同一评委的各类角色前后缀、大小写、分隔符、数字顺序与 8 位日期戳变体全部归并
+        same_variants = [
+            "judge-gemini-4-argon",
+            "gemini-4-argon",
+            "gemini4-argon",
+            "geminiargon4",
+            "Gemini_4_Argon",
+            "gemini-4-argon-20261129",
+            "blind-reviewer-gemini-4-argon",
+            "评委-gemini-4-argon",
+            "gemini-4-argon-评审",
+        ]
+        normalized = {review_log.normalize_judge_key(v) for v in same_variants}
+        self.assertEqual(len(normalized), 1, msg=f"应全部归并为同一指纹，实际得到: {normalized}")
+
+        # 反例：不同模型与不同版本号（尤其 5.3 vs 3.5）必须严格区分
+        self.assertNotEqual(
+            review_log.normalize_judge_key("gemini-4-argon"),
+            review_log.normalize_judge_key("gemini-4-carbon"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_key("glm-5.3-flash"),
+            review_log.normalize_judge_key("glm-3.5-flash"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_key("kimi-k3.1-pro"),
+            review_log.normalize_judge_key("kimi-k1.3-pro"),
+        )
+        self.assertNotEqual(
+            review_log.normalize_judge_key("gemini-4-argon"),
+            review_log.normalize_judge_key("gemini-3-argon"),
+        )
+
+    def test_07_anti_rename_dedupe_check_missing_and_human_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pack_dir = _make_pack(tmp, cases=("case-01", "case-02"))
+            log_path = tmp / "reviews.jsonl"
+
+            # 首次提交：judge-gemini-4-argon / gemini-4-argon
+            r1 = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "judge-gemini-4-argon",
+                "--judge-model", "gemini-4-argon",
+                "--D1", "6.0", "--D2", "5.0", "--D3", "4.0",
+                "--evidence", "初评记录：C1-C5 与 P1-P5 源码逐项核验完毕。",
+                "--note", "初评短板说明。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r1.returncode, 0, msg=r1.stdout + r1.stderr)
+
+            # 换写法（大小写/分隔符/日期戳/无前缀）重复提交 -> 必须拒绝（exit=2）
+            for alias in ("Gemini_4_Argon", "geminiargon4", "gemini-4-argon-20261129", "reviewer-gemini4-argon"):
+                r_dup = _run_submit([
+                    "--pack-dir", str(pack_dir),
+                    "--case-id", "case-01",
+                    "--judge-id", alias,
+                    "--judge-model", "gemini-4-argon",
+                    "--D1", "7.0", "--D2", "6.0", "--D3", "4.5",
+                    "--evidence", "换名重评尝试：C1-C5 与 P1-P5 核验。",
+                    "--note", "换名重评短板。",
+                    "--review-log", str(log_path),
+                ])
+                self.assertEqual(r_dup.returncode, 2, msg=f"alias={alias} 应被拒绝: {r_dup.stdout}")
+
+            # 彻底换评委 ID 但仍用同一非人工模型 -> 同步比对非人工模型名命中，必须拒绝（exit=2）
+            r_same_model = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "fresh-alias-xyz",
+                "--judge-model", "Gemini_4_Argon-20261129",
+                "--D1", "7.0", "--D2", "6.0", "--D3", "4.5",
+                "--evidence", "换 ID 同模型重评尝试：C1-C5 核验。",
+                "--note", "同模型换 ID 短板。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_same_model.returncode, 2, msg=r_same_model.stdout)
+
+            # 换不同模型家族 -> 允许通过
+            r_carbon = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "judge-gemini-4-carbon",
+                "--judge-model", "gemini-4-carbon",
+                "--D1", "7.0", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "异构模型二评：C1-C5 与 P1-P5 核验一致。",
+                "--note", "二评短板说明。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_carbon.returncode, 0, msg=r_carbon.stdout + r_carbon.stderr)
+
+            # 人工评委（judge_model=human）：不同人允许各自提交，同一人换前缀/日期戳被拒
+            r_h1 = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "judge-alice",
+                "--judge-model", "human",
+                "--D1", "6.5", "--D2", "5.5", "--D3", "4.0",
+                "--evidence", "人工评委 Alice 源码核验记录完整。",
+                "--note", "Alice 短板说明。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_h1.returncode, 0, msg=r_h1.stdout + r_h1.stderr)
+            r_h2 = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "judge-bob",
+                "--judge-model", "human",
+                "--D1", "6.0", "--D2", "5.0", "--D3", "4.0",
+                "--evidence", "人工评委 Bob 源码核验记录完整。",
+                "--note", "Bob 短板说明。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_h2.returncode, 0, msg=r_h2.stdout + r_h2.stderr)
+            r_h1_dup = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--case-id", "case-01",
+                "--judge-id", "reviewer-alice-20261129",
+                "--judge-model", "human",
+                "--D1", "7.0", "--D2", "6.0", "--D3", "4.0",
+                "--evidence", "人工评委 Alice 换名重评尝试。",
+                "--note", "Alice 重评短板。",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_h1_dup.returncode, 2, msg=r_h1_dup.stdout)
+
+            # 查缺模式：用不同写法或仅靠非人工模型名查询，均能识别 case-01 已交且零泄露
+            r_miss1 = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--judge-id", "geminiargon4",
+                "--check-missing", "--json",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_miss1.returncode, 0, msg=r_miss1.stdout + r_miss1.stderr)
+            p1 = json.loads(r_miss1.stdout)
+            self.assertEqual(p1["submitted_cases"], ["case-01"])
+            self.assertEqual(p1["missing_cases"], ["case-02"])
+
+            r_miss2 = _run_submit([
+                "--pack-dir", str(pack_dir),
+                "--judge-id", "any-new-alias",
+                "--judge-model", "Gemini_4_Argon-20261129",
+                "--check-missing", "--json",
+                "--review-log", str(log_path),
+            ])
+            self.assertEqual(r_miss2.returncode, 0, msg=r_miss2.stdout + r_miss2.stderr)
+            p2 = json.loads(r_miss2.stdout)
+            self.assertEqual(p2["submitted_cases"], ["case-01"])
+            self.assertEqual(p2["missing_cases"], ["case-02"])
+
+    def test_08_dedupe_latest_merges_renamed_same_judge(self) -> None:
+        rows = [
+            {
+                "schema_version": 1,
+                "review_id": "r-1",
+                "created_at": "2026-11-29T10:00:00+08:00",
+                "judge_id": "judge-gemini-4-argon",
+                "judge_model": "gemini-4-argon",
+                "pack_id": "pack-x",
+                "case_id": "case-01",
+                "D1": 5.0, "D2": 5.0, "D3": 4.0,
+            },
+            {
+                "schema_version": 1,
+                "review_id": "r-2",
+                "created_at": "2026-11-29T10:05:00+08:00",
+                "judge_id": "gemini-4-argon-20261129",
+                "judge_model": "Gemini_4_Argon",
+                "pack_id": "pack-x",
+                "case_id": "case-01",
+                "D1": 7.0, "D2": 6.5, "D3": 4.5,
+            },
+            {
+                "schema_version": 1,
+                "review_id": "r-3",
+                "created_at": "2026-11-29T10:06:00+08:00",
+                "judge_id": "judge-gemini-4-carbon",
+                "judge_model": "gemini-4-carbon",
+                "pack_id": "pack-x",
+                "case_id": "case-01",
+                "D1": 6.0, "D2": 6.0, "D3": 4.0,
+            },
+        ]
+        used, dups = review_log.dedupe_latest(rows)
+        self.assertEqual(dups, 1)
+        self.assertEqual([r["review_id"] for r in used], ["r-2", "r-3"])
+        agg = review_log.aggregate_reviews(used, mode="mean")
+        self.assertEqual(agg[0]["judge_count"], 2)
+        self.assertAlmostEqual(agg[0]["D"], 17.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
